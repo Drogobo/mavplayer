@@ -7,7 +7,7 @@ use crate::engine::MediaSource;
 use crate::engine::disc;
 use crate::settings::RepeatMode;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub const VIDEO_EXTS: &[&str] = &[
@@ -244,6 +244,44 @@ impl Playlist {
             self.order = (0..self.items.len()).collect();
         }
         start..end
+    }
+
+    /// Makes the playlist `sources` (another window saved a new version),
+    /// keeping the items still in it, with their ids and what was probed, and
+    /// `current` on the same item. Returns whether anything changed.
+    pub fn replace_sources(&mut self, sources: Vec<MediaSource>) -> bool {
+        if self.items.len() == sources.len() && self.items.iter().zip(&sources).all(|(it, s)| it.source == *s) {
+            return false;
+        }
+        let current_id = self.current.and_then(|c| self.items.get(c)).map(|it| it.id);
+        let mut old: HashMap<MediaSource, VecDeque<PlaylistItem>> = HashMap::new();
+        for it in std::mem::take(&mut self.items) {
+            old.entry(it.source.clone()).or_default().push_back(it);
+        }
+        for source in sources {
+            let item = match old.get_mut(&source).and_then(VecDeque::pop_front) {
+                Some(item) => item,
+                None => {
+                    self.next_id += 1;
+                    PlaylistItem {
+                        id: self.next_id - 1,
+                        source,
+                        title: None,
+                        artist: None,
+                        duration: None,
+                        video_stream: None,
+                        audio_stream: None,
+                        has_subtitles: false,
+                        probed: false,
+                        failed: false,
+                    }
+                }
+            };
+            self.items.push(item);
+        }
+        self.current = current_id.and_then(|id| self.items.iter().position(|it| it.id == id));
+        self.rebuild_order();
+        true
     }
 
     pub fn clear(&mut self) {
@@ -777,6 +815,25 @@ mod tests {
 
     fn names(p: &Playlist) -> Vec<String> {
         p.items.iter().map(|i| i.source.display_name()).collect()
+    }
+
+    #[test]
+    fn replacing_sources_keeps_items_and_the_current_one() {
+        let mut p = pl(&["a", "b", "c"]);
+        p.items[1].probed = true;
+        p.current = Some(1);
+        let (a, b) = (p.items[0].id, p.items[1].id);
+        let src = |names: &[&str]| names.iter().map(|n| MediaSource::File(PathBuf::from(n))).collect::<Vec<_>>();
+        assert!(!p.replace_sources(src(&["a", "b", "c"])));
+        // Another window removed "c", added "d" first and moved "a" last.
+        assert!(p.replace_sources(src(&["d", "b", "a"])));
+        assert_eq!(names(&p), ["d", "b", "a"]);
+        assert_eq!(p.current, Some(1));
+        assert!(p.items[1].probed && p.items[1].id == b && p.items[2].id == a);
+        assert!(!p.items[0].probed && ![a, b].contains(&p.items[0].id));
+        // The current item removed: nothing is current.
+        assert!(p.replace_sources(src(&["d", "a"])));
+        assert_eq!(p.current, None);
     }
 
     #[test]

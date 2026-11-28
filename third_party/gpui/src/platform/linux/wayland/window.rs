@@ -149,6 +149,13 @@ struct FrameLoop {
     /// at the compositor's pace even if this one draws nothing.
     wanted: Cell<bool>,
     loop_handle: RefCell<Option<calloop::LoopHandle<'static, WaylandClientStatePtr>>>,
+    /// Wakes the event loop, so the frame scheduled by `wake_frame_loop` runs
+    /// now. GPUI runs its tasks in idle callbacks, and an idle callback added
+    /// from inside one only runs after the loop's next poll returns, which
+    /// waits for an unrelated event (a timer, input). A video frame was drawn
+    /// up to a timer tick late, so frames reached the compositor in uneven
+    /// pairs, which makes a variable-refresh display flicker.
+    signal: RefCell<Option<calloop::LoopSignal>>,
 }
 
 impl WaylandWindowState {
@@ -440,10 +447,18 @@ impl WaylandWindowStatePtr {
                 this.run_frame();
             }
         });
+        if let Some(signal) = frame_loop.signal.borrow().as_ref() {
+            signal.wakeup();
+        }
     }
 
-    pub fn set_loop_handle(&self, handle: calloop::LoopHandle<'static, WaylandClientStatePtr>) {
+    pub fn set_loop_handle(
+        &self,
+        handle: calloop::LoopHandle<'static, WaylandClientStatePtr>,
+        signal: calloop::LoopSignal,
+    ) {
         *self.frame_loop.loop_handle.borrow_mut() = Some(handle);
+        *self.frame_loop.signal.borrow_mut() = Some(signal);
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -930,9 +945,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
-        let state_ptr = self.0.clone();
         let dp_size = size.to_device_pixels(self.scale_factor());
+        let mut state = self.borrow_mut();
+        let state_ptr = self.0.clone();
+        // MAVPLAYER-PATCH: remember the size, which un-maximizing restores
+        // (upstream restored the last size the compositor configured).
+        if !state.maximized && !state.fullscreen {
+            state.window_bounds.size = size;
+        }
 
         state.xdg_surface.set_window_geometry(
             state.bounds.origin.x.0 as i32,

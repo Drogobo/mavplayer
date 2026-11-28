@@ -2746,43 +2746,10 @@ impl PlayerView {
     }
 
     fn playlist_panel_menu(&self) -> Vec<M> {
-        let mut modes: Vec<_> = PlaylistThumbnails::ALL
-            .into_iter()
-            .map(|mode| {
-                M::action(mode.label(), move |this, _, cx| {
-                    this.settings.playlist_thumbnails = mode;
-                    this.apply_settings(cx);
-                })
-                .selected(self.settings.playlist_thumbnails == mode)
-            })
-            .collect();
-        modes.push(M::Separator);
-        modes.push(
-            M::action("Generate missing playlist thumbnails", |this, _, cx| {
-                this.generate_playlist_representatives(None, cx)
-            })
-            .enabled(self.playlist.items.iter().any(|it| {
-                matches!(it.source, MediaSource::File(_))
-                    && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
-            })),
-        );
-        modes.push(
-            M::action("Generate missing filmstrip thumbnails", |this, _, cx| {
-                this.generate_playlist_items(None, true, cx)
-            })
-            .enabled(
-                self.settings.timeline_thumbnails
-                    && self.playlist.items.iter().any(|it| {
-                        matches!(it.source, MediaSource::File(_))
-                            && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
-                    }),
-            ),
-        );
         let waveforms = vec![
             M::action("Generate missing waveforms", |this, _, cx| this.generate_playlist_waveforms(None, true, cx)),
             M::action("Regenerate audio waveforms", |this, _, cx| this.generate_playlist_waveforms(None, false, cx)),
         ];
-        let playlists = self.playlist_switch_menu();
         let closed = self
             .playlist_library
             .slots
@@ -2795,16 +2762,10 @@ impl PlayerView {
             .collect();
         let linked = self.playlist_library.active_slot().link.is_some();
         vec![
-            M::submenu("Switch playlist", playlists),
             M::submenu("Open saved playlist", closed),
-            M::action("Close playlist", |this, w, cx| this.close_playlist_workspace(w, cx))
-                .enabled(self.playlist_library.can_close()),
             M::action("New playlist…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::NamePlaylist(false), w, cx)
             }),
-            M::action("Open playlist file…", |this, w, cx| this.prompt_open_playlist_file(w, cx))
-                .icon(Icon::PlaylistFile)
-                .enabled(self.playlist_library.writable),
             M::action("Duplicate playlist as…", |this, w, cx| {
                 this.show_dialog(super::dialogs::Dialog::DuplicatePlaylist, w, cx)
             })
@@ -2824,31 +2785,12 @@ impl PlayerView {
                 .icon(Icon::Save)
                 .enabled(self.playlist_library.writable),
             M::Separator,
-            M::action("Add files", |this, w, cx| {
-                this.prompt_playlist_add(false, w, cx);
-            })
-            .icon(Icon::Add),
-            M::action("Add folder", |this, w, cx| {
-                this.prompt_playlist_add(true, w, cx);
-            })
-            .icon(Icon::OpenFolder),
-            M::action("Export playlist (M3U)", |this, w, cx| this.save_playlist(w, cx)).icon(Icon::Save),
-            M::action("Clear playlist", |this, w, cx| {
-                this.stop(w, cx);
-                this.playlist.clear();
-                this.playlist_selection.clear();
-                this.playlist_hovered = None;
-                cx.notify();
-            })
-            .icon(Icon::Clear),
-            M::Separator,
             M::action("Autohide playlist", |this, _, cx| {
                 this.settings.playlist_autohide = !this.settings.playlist_autohide;
                 this.playlist_autohide_open = true;
                 this.apply_settings(cx);
             })
             .checked(self.settings.playlist_autohide),
-            M::submenu("Thumbnails", modes),
             M::submenu("Waveforms", waveforms).enabled(self.settings.timeline_waveform),
         ]
     }

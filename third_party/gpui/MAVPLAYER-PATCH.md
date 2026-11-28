@@ -43,12 +43,22 @@ times a second (or more on faster displays). Now (`platform/linux/wayland/window
   the window's `WindowInvalidator` a function it calls when the window becomes
   dirty (`invalidate_view`, `set_dirty(true)`), and `Window::on_next_frame` calls
   it too. If no frame callback is pending, it runs a frame from the event loop
-  (`insert_idle`), never from inside the caller.
+  (`insert_idle`), never from inside the caller, and wakes the loop
+  (`LoopSignal::wakeup`, passed in by `client.rs`). GPUI runs its tasks in idle
+  callbacks, and calloop runs an idle added from inside one only after its
+  next poll returns: without the wake-up, a frame waited for an unrelated
+  event (a timer), so video frames reached the compositor up to 20 ms late
+  and in uneven pairs, which made variable-refresh displays flicker.
 - A wake that comes while a frame is running keeps the loop going at the
   compositor's pace for one more frame, even if this one draws nothing, so
   next-frame callbacks that ask for another frame cannot spin.
 - Hiding or showing the window forgets a pending callback (one asked for
   before hiding may never come), so showing it can start the loop again.
+
+On Wayland, `PlatformWindow::resize` also records the size as the window's
+restore size (`window_bounds`) unless it is maximized or fullscreen. Upstream
+kept the last size the compositor configured, so un-maximizing a window the
+app had resized brought back an older size.
 
 Besides that, two float literals in `src/taffy.rs` are typed `f32` (a
 future-incompatibility warning that path dependencies show). Nothing else is

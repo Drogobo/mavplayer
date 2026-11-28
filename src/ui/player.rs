@@ -24,7 +24,7 @@ use gpui::{
     RenderImage, Subscription, Window, px, size,
 };
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -92,6 +92,10 @@ pub struct Scrub {
 /// on, nothing can still be reading it. (Each extra one kept a whole frame,
 /// 8 MB at 1080p and 33 MB at 4K, in video memory.)
 const RETIRE_AFTER: u8 = 2;
+
+/// While video frames arrive at least this often, a timer's chrome redraw
+/// waits for the next one (see [`PlayerView::redraw_chrome`]).
+const FRAME_FLOWING: Duration = Duration::from_millis(100);
 
 const LIBRARY_LOCKED: &str = "Playlists can't be changed: playlists.json is from a newer MavPlayer or damaged";
 /// Minimum time between seeks while the progress bar is dragged.
@@ -224,9 +228,15 @@ pub struct PlayerView {
     pub disc_scan: Option<(String, Option<disc::DiscContent>)>,
     pub reading_disc: bool,
     pub fitted_for: Option<u64>,
-    /// A requested window size and how many more times to re-apply it if
-    /// the compositor's configure overrode it.
-    pub pending_fit: Option<(gpui::Size<Pixels>, u8)>,
+    /// The window has had its one automatic fit (the first video it showed).
+    pub auto_fitted: bool,
+    /// The size MavPlayer last gave the window (when it opened, or a fit).
+    /// Any other size was chosen by the user or the compositor (resized,
+    /// maximized, tiled), and opening a file then leaves the window alone.
+    pub own_size: gpui::Size<Pixels>,
+    /// A requested window size, the size before it, and how many more times
+    /// to re-apply it if the compositor's configure overrode it.
+    pub pending_fit: Option<(gpui::Size<Pixels>, gpui::Size<Pixels>, u8)>,
     pub load_counter: u64,
     pub last_status: Status,
     pub was_fullscreen: bool,
@@ -252,6 +262,10 @@ pub struct PlayerView {
     pub frame_pad: u32,
     /// The current frame has been drawn (has a GPU texture to free later).
     pub frame_painted: bool,
+    /// When the last video frame came from the engine.
+    last_frame_at: Instant,
+    /// A timer's chrome redraw is waiting for the next video frame.
+    chrome_due: bool,
     last_render: Instant,
     /// Frames keep arriving but the window isn't drawn (minimised, on
     /// another desktop): the engine skips converting pictures for it.
@@ -260,6 +274,8 @@ pub struct PlayerView {
     pub hidden_to_tray: bool,
     /// When the window last lost the focus (see `in_front`).
     deactivated_at: Option<Instant>,
+    /// When to look at the playlist library once more after gaining focus.
+    refresh_playlists_at: Option<Instant>,
     _subs: Vec<Subscription>,
 }
 
@@ -435,7 +451,7 @@ impl PlayerView {
                 match this.update_in(cx, |v, window, cx| {
                     let playing = !v.player.paused() && v.player.with_state(|s| s.status == Status::Playing);
                     if playing && (!window.is_fullscreen() || v.controls_visible()) {
-                        cx.notify();
+                        v.redraw_chrome(cx);
                     }
                     playing
                 }) {
@@ -478,8 +494,11 @@ impl PlayerView {
         subs.push(cx.observe_window_activation(window, |v, window, cx| {
             if !window.is_window_active() {
                 v.deactivated_at = Some(Instant::now());
+                // Edits made just now reach the window that takes focus.
+                v.save_playlist_session(false, false);
             } else {
                 v.refresh_playlist_library(cx);
+                v.refresh_playlists_at = Some(Instant::now() + Duration::from_millis(600));
             }
         }));
         subs.push(cx.observe_window_appearance(window, |v, window, cx| {
@@ -601,6 +620,8 @@ impl PlayerView {
             disc_scan: None,
             reading_disc: false,
             fitted_for: None,
+            auto_fitted: false,
+            own_size: window.viewport_size(),
             pending_fit: None,
             load_counter: 0,
             last_status: Status::Idle,
@@ -617,10 +638,13 @@ impl PlayerView {
             surface_translucent: false,
             frame_pad: 0,
             frame_painted: false,
+            last_frame_at: Instant::now() - FRAME_FLOWING,
+            chrome_due: false,
             last_render: Instant::now(),
             video_hidden: false,
             hidden_to_tray: false,
             deactivated_at: None,
+            refresh_playlists_at: None,
             settings,
             _subs: subs,
         };
@@ -670,6 +694,10 @@ impl PlayerView {
                 );
             }
             self.frame_size = (f.width, f.height);
+            self.last_frame_at = Instant::now();
+            if std::mem::take(&mut self.chrome_due) {
+                cx.notify();
+            }
             self.ui_stats.0 += 1;
             self.frame_pad = f.pad;
             if let Some(buf) = image::RgbaImage::from_raw(f.width + 2 * f.pad, f.height + 2 * f.pad, f.bgra) {
@@ -891,6 +919,11 @@ impl PlayerView {
     }
 
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Frames stopped coming: don't keep a redraw waiting for one.
+        if self.chrome_due && self.last_frame_at.elapsed() >= FRAME_FLOWING {
+            self.chrome_due = false;
+            cx.notify();
+        }
         self.update_playlist_autohide(window, cx);
         let mut changed = self.update_thumbnails(window.is_fullscreen());
         let current = self.player.state();
@@ -950,6 +983,10 @@ impl PlayerView {
             changed = true;
         }
         self.save_volume_soon();
+        if self.refresh_playlists_at.is_some_and(|at| Instant::now() >= at) {
+            self.refresh_playlists_at = None;
+            self.refresh_playlist_library(cx);
+        }
         if self.playlist_save_at.elapsed() >= Duration::from_secs(1) {
             self.playlist_save_at = Instant::now();
             if self.playlist_library.autosave() {
@@ -975,15 +1012,16 @@ impl PlayerView {
             self.ui_stats = (0, 0, Instant::now());
         }
         self.update_next();
-        if let Some((want, tries)) = self.pending_fit {
+        if let Some((want, before, tries)) = self.pending_fit {
             let got = window.viewport_size();
-            let off = (f32::from(got.width) - f32::from(want.width)).abs()
-                + (f32::from(got.height) - f32::from(want.height)).abs();
-            if off < 4.0 || tries == 0 || window.is_fullscreen() || window.is_maximized() {
+            // Re-apply only a request the compositor dropped (the window kept
+            // its old size). Any other size is the user's or the compositor's
+            // choice (maximized, tiled, resized by hand): keep it.
+            if near(got, want) || !near(got, before) || tries == 0 || window.is_fullscreen() || window.is_maximized() {
                 self.pending_fit = None;
             } else {
                 window.resize(want);
-                self.pending_fit = Some((want, tries - 1));
+                self.pending_fit = Some((want, before, tries - 1));
             }
         }
         if let Some(mut mk) = self.media_keys.take() {
@@ -1022,6 +1060,20 @@ impl PlayerView {
             changed = true;
         }
         if changed {
+            self.redraw_chrome(cx);
+        }
+    }
+
+    /// A redraw of the chrome from a timer (the position, the clock, the
+    /// auto-hide). While video plays it waits for the next frame, so that
+    /// frame draws both and the window presents once per video frame, never
+    /// in between. On a variable refresh rate display (KWin turns VRR on for
+    /// fullscreen windows) each present is a refresh of its own, and the
+    /// uneven intervals of extra ones made the picture flicker.
+    pub(super) fn redraw_chrome(&mut self, cx: &mut Context<Self>) {
+        if self.last_frame_at.elapsed() < FRAME_FLOWING {
+            self.chrome_due = true;
+        } else {
             cx.notify();
         }
     }
@@ -1036,7 +1088,7 @@ impl PlayerView {
                 _ => None,
             });
             // Do not hold the playback-state mutex while walking the playlist.
-            let paths: std::collections::HashSet<&Path> = self
+            let paths: HashSet<&Path> = self
                 .playlist
                 .items
                 .iter()
@@ -1321,7 +1373,7 @@ impl PlayerView {
     }
 
     pub(super) fn remove_playlist_items(&mut self, ids: &[u64], window: &mut Window, cx: &mut Context<Self>) {
-        let ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let ids: HashSet<u64> = ids.iter().copied().collect();
         if self.playlist.current.and_then(|i| self.playlist.items.get(i)).is_some_and(|it| ids.contains(&it.id)) {
             self.stop(window, cx);
         }
@@ -1574,15 +1626,6 @@ impl PlayerView {
         self.restore_playlist_workspace(window, cx);
     }
 
-    pub(super) fn close_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.playlist_library.can_close() {
-            return;
-        }
-        self.stop(window, cx);
-        self.playlist_library.close_active();
-        self.restore_playlist_workspace(window, cx);
-    }
-
     pub(super) fn delete_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.playlist_library.can_delete() {
             return;
@@ -1658,20 +1701,30 @@ impl PlayerView {
     }
 
     /// Takes in playlists other windows saved. Called when the window gains
-    /// focus. The playlist playing here keeps what it has until it stops.
+    /// focus (and once more shortly after, for a save the other window made
+    /// as it lost focus). What plays here goes on playing: the playlist keeps
+    /// its items, and the current one, where they are still in it.
     pub(super) fn refresh_playlist_library(&mut self, cx: &mut Context<Self>) {
         // Our own changes go first, so they're merged rather than lost.
         self.save_playlist_session(false, false);
-        let busy = matches!(self.player.state().status, Status::Loading | Status::Playing | Status::Paused);
-        if self.playlist_library.refresh(busy) {
-            let snapshot = self.playlist_library.snapshot().clone();
-            self.playlist.clear();
-            self.playlist_selection.clear();
-            self.playlist_hovered = None;
-            self.playlist_previews.hover = None;
-            self.armed = None;
-            self.playlist.add(snapshot.sources);
-            self.probe_playlist(cx);
+        if self.playlist_library.refresh() {
+            let sources = self.playlist_library.snapshot().sources.clone();
+            let before: HashSet<u64> = self.playlist.items.iter().map(|it| it.id).collect();
+            if self.playlist.replace_sources(sources) {
+                let mut gone = before;
+                for it in &self.playlist.items {
+                    gone.remove(&it.id);
+                }
+                self.playlist_selection.remove(&gone);
+                if self.playlist_hovered.is_some_and(|id| gone.contains(&id)) {
+                    self.playlist_hovered = None;
+                }
+                if self.playlist_previews.hover.as_ref().is_some_and(|h| gone.contains(&h.id)) {
+                    self.playlist_previews.hover = None;
+                }
+                self.probe_playlist(cx);
+                self.update_next();
+            }
         }
         cx.notify();
     }
@@ -2267,12 +2320,21 @@ impl PlayerView {
             return;
         }
         self.fitted_for = Some(self.load_counter);
-        if self.settings.fit_window_to_video {
+        // Only the window's first video, so later files never move or resize
+        // it: on Wayland the compositor re-places a window that grows, and a
+        // grown window can run off the screen.
+        let video = self.player.with_state(|s| s.video.is_some() && s.media.as_ref().is_some_and(|m| m.has_video()));
+        if self.auto_fitted || !video {
+            return;
+        }
+        self.auto_fitted = true;
+        // Not once the user has sized the window (or maximized or tiled it).
+        if self.settings.fit_window_to_video && near(window.viewport_size(), self.own_size) {
             self.fit_window(true, window, cx);
         }
     }
 
-    /// Sizes the window to the video (capped to the screen). Opening a file
+    /// Sizes the window to the video (capped to the screen). The first video
     /// only grows it (`grow_only`): a small video leaves a larger window as it
     /// is. The Fit Window to Video command fits it exactly, shrinking too.
     pub fn fit_window(&mut self, grow_only: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2326,8 +2388,10 @@ impl PlayerView {
             h = h.max(ch);
         }
         let want = size(px(w as f32), px(h as f32));
+        let before = window.viewport_size();
         window.resize(want);
-        self.pending_fit = Some((want, 4));
+        self.own_size = want;
+        self.pending_fit = Some((want, before, 4));
     }
 
     pub fn is_fullscreen(&self, window: &Window) -> bool {
@@ -3286,4 +3350,9 @@ mod tests {
         assert_eq!(parse_volume("loud"), None);
         assert_eq!(parse_volume(""), None);
     }
+}
+
+/// Two window sizes are the same, give or take rounding.
+fn near(a: gpui::Size<Pixels>, b: gpui::Size<Pixels>) -> bool {
+    (f32::from(a.width) - f32::from(b.width)).abs() + (f32::from(a.height) - f32::from(b.height)).abs() < 4.0
 }

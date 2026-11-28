@@ -1797,7 +1797,7 @@ impl PlayerView {
                     .child(self.toggle_row(
                         "fit",
                         "Resize window to fit video",
-                        Some("Grows the window for larger videos; never shrinks it"),
+                        Some("Grows the window for the first video it shows, unless you have resized it; never shrinks it"),
                         s.fit_window_to_video,
                         |t, _| t.settings.fit_window_to_video = !t.settings.fit_window_to_video,
                         cx,

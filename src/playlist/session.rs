@@ -385,8 +385,8 @@ pub(crate) struct Library {
     pub slots: Vec<Slot>,
     /// False when `playlists.json` is from a newer MavPlayer or damaged.
     pub writable: bool,
-    /// The first window remembers which playlists are open and selected;
-    /// other windows leave that alone.
+    /// The first window remembers which playlist is selected and which are
+    /// listed; other windows only add the playlists they make.
     owns_layout: bool,
     layout_dirty: bool,
     /// Deleted here, not yet removed from disk: (id, has a numbered file).
@@ -433,10 +433,12 @@ impl Library {
                 let slot = lib.store.slot(id, &index.playlists[&id]);
                 lib.slots.push(slot);
             }
+            // Every window lists the same playlists; only the first one also
+            // starts on the one selected last time.
+            for slot in &mut lib.slots {
+                slot.open = slot.id.is_some_and(|id| index.open.contains(&id));
+            }
             if primary {
-                for slot in &mut lib.slots {
-                    slot.open = slot.id.is_some_and(|id| index.open.contains(&id));
-                }
                 lib.active =
                     index.active.and_then(|a| lib.slots.iter().position(|s| s.id == Some(a))).unwrap_or_default();
             }
@@ -517,21 +519,6 @@ impl Library {
         }
         self.active = index;
         self.slots[index].open = true;
-        self.layout_dirty = true;
-        true
-    }
-
-    pub fn can_close(&self) -> bool {
-        self.active != 0 || self.slots.iter().enumerate().any(|(i, s)| i != self.active && s.open)
-    }
-
-    pub fn close_active(&mut self) -> bool {
-        if !self.can_close() {
-            return false;
-        }
-        self.slots[self.active].open = false;
-        self.active = self.slots.iter().position(|s| s.open).unwrap_or(0);
-        self.slots[self.active].open = true;
         self.layout_dirty = true;
         true
     }
@@ -617,7 +604,7 @@ impl Library {
     }
 
     /// A later window starts on an empty playlist of its own, with the rest
-    /// of the library a menu away.
+    /// of the library in its playlist switcher.
     pub fn start_blank(&mut self) {
         self.push_temporary("New playlist");
     }
@@ -668,6 +655,9 @@ impl Library {
             return Ok(());
         }
         let _lock = self.store.lock()?;
+        // Another window saved since this one last looked: `refresh` still has
+        // to take that in after this save.
+        let behind = stamp(&self.store.index()) != self.index_stamp;
         let mut index = match self.store.read() {
             OnDisk::Current(index) => index,
             OnDisk::Missing => Index::empty(),
@@ -700,8 +690,13 @@ impl Library {
                 next_id - 1
             });
             // New, or deleted in another window since: write its file too.
-            if slot.link.is_none() && !index.playlists.contains_key(&id) {
+            let new = !index.playlists.contains_key(&id);
+            if new && slot.link.is_none() {
                 slot.items_dirty = true;
+            }
+            // A playlist made in a later window is listed in every window.
+            if new && slot.open && !self.owns_layout && !index.open.contains(&id) {
+                index.open.push(id);
             }
             if slot.items_dirty
                 && !slot.read_only
@@ -725,7 +720,10 @@ impl Library {
             if let Some(id) = self.slots[self.active].id {
                 index.active = Some(id);
             }
-            index.open = self.slots.iter().filter(|s| s.open).filter_map(|s| s.id).collect();
+            // Playlists other windows made since this one last looked stay listed.
+            let known: Vec<u64> = self.slots.iter().filter_map(|s| s.id).collect();
+            let theirs: Vec<u64> = index.open.iter().copied().filter(|id| !known.contains(id)).collect();
+            index.open = self.slots.iter().filter(|s| s.open).filter_map(|s| s.id).chain(theirs).collect();
             self.layout_dirty = false;
         }
         index.open.retain(|id| index.playlists.contains_key(id));
@@ -733,15 +731,14 @@ impl Library {
         index.version = VERSION;
         index.next_id = next_id;
         write_json(&self.store.index(), &index)?;
-        self.index_stamp = stamp(&self.store.index());
+        self.index_stamp = if behind { None } else { stamp(&self.store.index()) };
         failed.map_or(Ok(()), Err)
     }
 
-    /// Takes in what other windows saved since this one last looked. The
-    /// active playlist is left alone while `active_busy` (it's playing).
+    /// Takes in what other windows saved since this one last looked.
     /// Returns true when the active playlist's items changed and the window
     /// should show them again.
-    pub fn refresh(&mut self, active_busy: bool) -> bool {
+    pub fn refresh(&mut self) -> bool {
         if !self.writable {
             return false;
         }
@@ -759,13 +756,14 @@ impl Library {
         for id in index.ids() {
             let entry = &index.playlists[&id];
             let Some(pos) = old.iter().position(|s| s.id == Some(id)) else {
-                let slot = self.store.slot(id, entry);
+                let mut slot = self.store.slot(id, entry);
+                slot.open = index.open.contains(&id);
                 self.slots.push(slot);
                 continue;
             };
             let mut slot = old.remove(pos);
             let is_active = slot.uid == active_uid;
-            if !(is_active && active_busy) && slot.update_from(&self.store, entry) && is_active {
+            if slot.update_from(&self.store, entry) && is_active {
                 reload = true;
             }
             self.slots.push(slot);
@@ -881,23 +879,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_playlist_preserves_saved_contents() {
-        let dir = scratch("close");
-        let mut lib = Library::load_in(dir.clone(), true);
-        lib.create("Second".into());
-        lib.capture(snapshot("movie.mp4", 42.), true, false);
-        assert!(lib.close_active());
-        assert_eq!(lib.active, 0);
-        assert!(!lib.slots[1].open);
-        lib.flush().unwrap();
-        let mut restored = Library::load_in(dir.clone(), true);
-        assert!(!restored.slots[1].open);
-        assert!(restored.switch(1));
-        assert_eq!(restored.snapshot(), &snapshot("movie.mp4", 42.));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn duplicate_preserves_live_contents_without_overwriting_original() {
         let dir = scratch("duplicate");
         let mut lib = Library::load_in(dir.clone(), true);
@@ -963,26 +944,35 @@ mod tests {
 
         // Switching to the first window shows the second's edit.
         select(&mut first, "Default playlist");
-        assert!(first.refresh(false));
+        assert!(first.refresh());
         assert_eq!(first.snapshot().sources.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn refresh_leaves_the_playing_playlist_alone() {
-        let dir = scratch("busy");
+    fn every_window_lists_the_saved_playlists() {
+        let dir = scratch("listed");
         let mut first = Library::load_in(dir.clone(), true);
         first.capture(files(&["/m/a.mkv"]), true, false);
+        first.create("Album".into());
         first.flush().unwrap();
+
         let mut second = Library::load_in(dir.clone(), false);
-        select(&mut second, "Default playlist");
-        second.capture(files(&["/m/a.mkv", "/m/b.mkv"]), true, false);
+        second.start_blank();
+        let listed = |lib: &Library| lib.slots.iter().filter(|s| s.open).map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(listed(&second), ["Default playlist", "Album", "New playlist"]);
+        assert_eq!(second.name(), "New playlist");
+
+        // A playlist made in the second window shows up in the first, and
+        // the first saving its own layout doesn't hide it again.
+        second.create("Mix".into());
         second.flush().unwrap();
-        assert!(!first.refresh(true));
-        assert_eq!(first.snapshot().sources.len(), 1);
-        // Once it stops, the change comes through.
-        assert!(first.refresh(false));
-        assert_eq!(first.snapshot().sources.len(), 2);
+        first.switch(0);
+        first.flush().unwrap();
+        first.refresh();
+        assert!(listed(&first).contains(&"Mix".to_string()));
+        assert!(listed(&Library::load_in(dir.clone(), true)).contains(&"Mix".to_string()));
+        assert!(listed(&Library::load_in(dir.clone(), false)).contains(&"Mix".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
