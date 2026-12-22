@@ -220,7 +220,9 @@ fn parse_cue_file(p: &Path) -> anyhow::Result<CdToc> {
         Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
     };
     let dir = p.parent().unwrap_or(Path::new("."));
-    let toc = parse_cue(&text, dir, |f| std::fs::metadata(f).ok().map(|m| m.len()))?;
+    // Windows tools often start the file with a byte order mark.
+    let text = text.trim_start_matches('\u{feff}');
+    let toc = parse_cue(text, dir, |f| std::fs::metadata(f).ok().map(|m| m.len()))?;
     if toc.tracks.is_empty() {
         anyhow::bail!("{} has no audio tracks in raw (BINARY) data files", p.display());
     }

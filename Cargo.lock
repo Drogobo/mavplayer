@@ -3427,6 +3427,7 @@ dependencies = [
  "ttf-parser 0.20.0",
  "unicode-segmentation",
  "winresource",
+ "zbus",
 ]
 
 [[package]]

@@ -187,13 +187,12 @@ impl PlayerView {
     fn play_disc_dvd(&mut self, path: String, menus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_dialog(window, cx);
         if menus {
-            self.save_current_position();
-            self.playlist.clear();
+            self.replace_playlist();
             self.playlist.add(vec![engine::MediaSource::Dvd { path, title: 0, angle: 1 }]);
             self.play_index(0, window, cx);
             return;
         }
-        self.playlist.clear();
+        self.replace_playlist();
         match self.dvd_titles.as_ref().filter(|(p, _)| *p == path).and_then(|(_, t)| disc::main_title(t)) {
             Some(n) => self.play_dvd_title(path, n, window, cx),
             None => self.open_dvd_auto(path, window, cx),
@@ -207,7 +206,7 @@ impl PlayerView {
                 let t = text.trim().to_string();
                 if !t.is_empty() {
                     self.close_dialog(window, cx);
-                    self.open_sources(vec![playlist::source_for_arg(&t)], window, cx);
+                    self.open_sources(playlist::sources_for_arg(&t), window, cx);
                 }
             }
             "playlist_name" => {
@@ -1735,11 +1734,7 @@ impl PlayerView {
                             s.theme,
                             |this, v, cx| {
                                 this.settings.theme = v;
-                                this.theme = match v {
-                                    ThemeMode::Dark => super::theme::Theme::dark(),
-                                    ThemeMode::Light => super::theme::Theme::light(),
-                                    ThemeMode::System => this.theme,
-                                };
+                                this.theme = super::theme::Theme::of(v, cx.window_appearance());
                                 cx.notify();
                             },
                             cx,
@@ -2621,6 +2616,10 @@ impl PlayerView {
                                     this.settings = crate::settings::Settings { recent, ..Default::default() };
                                     this.theme = super::theme::Theme::resolve(this.settings.theme, w);
                                     this.apply_settings(cx);
+                                    // What these pages apply themselves when changed.
+                                    super::keymap::apply(cx, &this.settings.key_bindings);
+                                    this.player.set_audio_fx(this.settings.audio_fx.clone());
+                                    super::shell::set_tray(&this.settings, false, cx);
                                     this.osd("Preferences reset", cx);
                                 },
                                 cx,
@@ -3291,7 +3290,7 @@ impl PlayerView {
                             })
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.close_dialog(w, cx);
-                                this.playlist.clear();
+                                this.replace_playlist();
                                 this.play_dvd_title(p.clone(), n, w, cx);
                             })),
                     );
@@ -3374,8 +3373,7 @@ impl PlayerView {
                     true,
                     move |this, _, w, cx| {
                         this.close_dialog(w, cx);
-                        this.save_current_position();
-                        this.playlist.clear();
+                        this.replace_playlist();
                         let sources = files.iter().map(|f| engine::MediaSource::File(f.clone())).collect();
                         this.open_sources(sources, w, cx);
                     },

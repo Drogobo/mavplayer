@@ -21,7 +21,7 @@ use crate::settings::{BarControl, PlaylistThumbnails, RepeatMode, ScrollAction, 
 use gpui::{
     AnyElement, AnyView, Bounds, ClickEvent, Context, Corners, CursorStyle, Decorations, Div, DragMoveEvent, ElementId,
     ExternalPaths, Focusable, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    RenderImage, ResizeEdge, Resource, ScrollDelta, ScrollWheelEvent, SharedString, Stateful, StyleRefinement, Window,
+    RenderImage, ResizeEdge, Resource, ScrollWheelEvent, SharedString, Stateful, StyleRefinement, Window,
     WindowControlArea, canvas, deferred, div, img, point, prelude::*, px, relative, rgba, size,
 };
 use std::cell::Cell;
@@ -106,6 +106,8 @@ const FULLSCREEN_CONTROL_BAR_H: f32 = 74.0;
 const RESIZE_EDGE: f32 = 6.0;
 /// Playlist row height and the list's vertical padding (`py_1`).
 const ROW_H: f32 = 34.0;
+/// How far the fullscreen controls' background fades out above them.
+const OVERLAY_FADE: Pixels = px(40.);
 const LIST_PAD: f32 = 4.0;
 
 /// A playlist row or selected group being dragged to a new position.
@@ -426,8 +428,13 @@ impl PlayerView {
             .child(
                 btn("win-close", Icon::WindowClose, true)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, w, _| {
-                        // Like the compositor's close button: quits, or waits in the tray.
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        // Like the compositor's close button: hides while
+                        // playing in the background, quits, or waits in the tray.
+                        if this.hide_on_close(cx) {
+                            this.hide_to_tray(w, cx);
+                            return;
+                        }
                         this.save_state();
                         w.remove_window();
                     })),
@@ -743,19 +750,16 @@ impl PlayerView {
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(p) => p.y,
-                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
-                };
-                if dy.abs() < 0.2 {
+                let steps = this.wheel.steps(ev) as f64;
+                if steps == 0.0 {
                     return;
                 }
                 match this.settings.scroll_action {
                     ScrollAction::Volume => {
-                        let v = this.player.volume() + dy.signum() as f64 * this.settings.volume_step / 100.0;
+                        let v = this.player.volume() + steps * this.settings.volume_step / 100.0;
                         this.set_volume(v, cx);
                     }
-                    ScrollAction::Seek => this.seek_relative(dy.signum() as f64 * this.settings.seek_step, false, cx),
+                    ScrollAction::Seek => this.seek_relative(steps * this.settings.seek_step, false, cx),
                     ScrollAction::Nothing => {}
                 }
             }));
@@ -1532,12 +1536,8 @@ impl PlayerView {
             .child(icon(pp_icon, px(18.), t.on_accent))
             .tooltip(tooltip("Play / Pause (Space)", t))
             .on_click(cx.listener(|this, _, w, cx| {
-                if this.player.is_active() {
-                    this.player.toggle_pause();
-                } else if let Some(i) =
-                    this.playlist.current.or(if this.playlist.items.is_empty() { None } else { Some(0) })
-                {
-                    this.play_index(i, w, cx);
+                if this.can_play() {
+                    this.play_pause(w, cx);
                 } else {
                     this.prompt_open(false, false, w, cx);
                 }
@@ -1631,12 +1631,9 @@ impl PlayerView {
                     .flex_none()
                     .items_center()
                     .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                        let dy = match ev.delta {
-                            ScrollDelta::Lines(p) => p.y,
-                            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
-                        };
-                        if dy.abs() >= 0.2 {
-                            let s = this.player.speed() + 0.05 * dy.signum() as f64;
+                        let steps = this.wheel.steps(ev) as f64;
+                        if steps != 0.0 {
+                            let s = this.player.speed() + 0.05 * steps;
                             this.set_speed((s / 0.05).round() * 0.05, cx);
                         }
                         cx.stop_propagation();
@@ -2031,16 +2028,20 @@ impl PlayerView {
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
                 let t = this.theme;
-                let badge_entries = range
-                    .clone()
-                    .filter_map(|i| {
-                        filtered
-                            .get(i)
-                            .and_then(|&j| this.playlist.items.get(j))
-                            .and_then(|it| super::cache_badges::Entry::new(it, &this.settings))
-                    })
-                    .collect();
-                this.cache_badges.retain_visible(badge_entries);
+                // The list also asks for row 0 alone, to measure it: that
+                // isn't what is on screen.
+                if range != (0..1) || count == 1 {
+                    let badge_entries = range
+                        .clone()
+                        .filter_map(|i| {
+                            filtered
+                                .get(i)
+                                .and_then(|&j| this.playlist.items.get(j))
+                                .and_then(|it| super::cache_badges::Entry::new(it, &this.settings))
+                        })
+                        .collect();
+                    this.cache_badges.retain_visible(badge_entries);
+                }
                 if super::playlist_thumbnails::PlaylistPreviews::mode(&this.settings).inline() {
                     let visible: Vec<_> = range
                         .clone()
@@ -3043,7 +3044,9 @@ impl PlayerView {
                 // Text input must not inherit playback or DVD shortcuts.
                 "EditingText"
             } else if playlist_focused {
-                PLAYLIST_CTX
+                // Both: the player's shortcuts work here too, and the
+                // playlist's own (bound later) win where they overlap.
+                "Player Playlist"
             } else if self.dvd_buttons() {
                 // Both: the player's shortcuts, with the disc's buttons on top.
                 if self.playlist_shown() { "Player DvdMenu PlaylistVisible" } else { "Player DvdMenu" }
@@ -3103,7 +3106,10 @@ impl PlayerView {
                     let had_playlist_hover = this.menu.is_none() && this.playlist_previews.hover.take().is_some();
                     let had_hover = this.pointer_over_controls || had_playlist_hover;
                     let was_dropping = this.dropping;
-                    this.pointer_over_controls = false;
+                    // So does moving onto the fullscreen controls, which
+                    // set this just before.
+                    this.pointer_over_controls &= window.is_window_hovered()
+                        && window.mouse_position().y >= this.control_bounds.get().top() - OVERLAY_FADE;
                     this.dropping = false;
                     if had_hover || was_dropping {
                         cx.notify();
@@ -3126,7 +3132,7 @@ impl PlayerView {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .pt(px(40.))
+                    .pt(OVERLAY_FADE)
                     .bg(gpui::linear_gradient(
                         0.,
                         gpui::linear_color_stop(rgba(0x000000d0), 0.),

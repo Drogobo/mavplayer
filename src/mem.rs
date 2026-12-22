@@ -34,6 +34,11 @@ pub fn tune() {
 /// Starts the thread that hands unused memory back.
 pub fn start() {
     let spawned = std::thread::Builder::new().name("mem-trim".into()).spawn(|| {
+        // What the last trim left: free chunks between used ones, whose pages
+        // are handed back already but still count as free. Trimming walks
+        // every arena, so do it again only once there is more to gain.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let mut left = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
             crate::engine::release_idle_devices(std::time::Duration::from_secs(30));
@@ -42,8 +47,11 @@ pub fn start() {
                 imp::release_idle(std::time::Duration::from_secs(1));
                 imp::release_idle_frames(std::time::Duration::from_secs(1));
                 // SAFETY: plain glibc calls; both lock each arena themselves.
-                if unsafe { libc::mallinfo2() }.fordblks > 8 << 20 {
+                let free = unsafe { libc::mallinfo2() }.fordblks;
+                left = left.min(free);
+                if free > left + (8 << 20) {
                     unsafe { libc::malloc_trim(0) };
+                    left = unsafe { libc::mallinfo2() }.fordblks;
                 }
             }
         }

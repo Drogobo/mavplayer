@@ -56,7 +56,7 @@ impl PlayerView {
         let mut v = vec![
             act(if paused || !playing { "Play" } else { "Pause" }, TogglePause)
                 .icon(if paused || !playing { Icon::Play } else { Icon::Pause })
-                .enabled(playing),
+                .enabled(self.can_play()),
             act("Stop", Stop).icon(Icon::Stop).enabled(playing),
             act("Previous", PlayPrevious).icon(Icon::Previous).enabled(!self.playlist.items.is_empty()),
             act("Next", PlayNext).icon(Icon::Next).enabled(!self.playlist.items.is_empty()),
@@ -213,7 +213,7 @@ impl PlayerView {
             })
             .unwrap_or_default();
         let mut v = vec![
-            act(if self.player.paused() || !active { "Play" } else { "Pause" }, TogglePause).enabled(active),
+            act(if self.player.paused() || !active { "Play" } else { "Pause" }, TogglePause).enabled(self.can_play()),
             act("Stop", Stop).enabled(active),
             act("Previous", PlayPrevious),
             act("Next", PlayNext),
@@ -316,7 +316,9 @@ impl PlayerView {
             })
             .selected(dev.is_none()),
         ];
-        for d in self.audio_devices.iter() {
+        // The chosen one is listed even if it isn't connected right now.
+        let chosen = dev.iter().filter(|d| !self.audio_devices.contains(d));
+        for d in chosen.chain(self.audio_devices.iter()) {
             let name = d.clone();
             let sel = dev.as_deref() == Some(d.as_str());
             devices.push(

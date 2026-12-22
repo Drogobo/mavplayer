@@ -34,7 +34,7 @@ pub fn probe(source: &MediaSource, cfg: &EngineConfig) -> Option<ProbeResult> {
     };
     let has_subtitles = info.tracks.iter().any(|t| t.kind == TrackKind::Subtitle)
         || (video_stream.is_some()
-            && matches!(source, MediaSource::File(path) if !super::subs::find_sidecar_subtitles(path).is_empty()));
+            && matches!(source, MediaSource::File(path) if !super::subs::find_sidecar_subtitles(path, &[]).is_empty()));
     Some(ProbeResult {
         duration: info.duration,
         video_stream,

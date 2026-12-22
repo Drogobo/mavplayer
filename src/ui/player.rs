@@ -93,9 +93,50 @@ pub struct Scrub {
 /// 8 MB at 1080p and 33 MB at 4K, in video memory.)
 const RETIRE_AFTER: u8 = 2;
 
+/// The screen is kept awake until this long after the last video frame (a
+/// short stall, a seek or buffering doesn't let it go).
+const KEEP_AWAKE_AFTER_FRAME: Duration = Duration::from_secs(5);
+
 /// While video frames arrive at least this often, a timer's chrome redraw
 /// waits for the next one (see [`PlayerView::redraw_chrome`]).
 const FRAME_FLOWING: Duration = Duration::from_millis(100);
+
+/// How often the position is saved while playing, for a crash or power cut.
+const RESUME_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Turns wheel events into whole steps (of volume, seeking, speed). A notch
+/// of an ordinary wheel is one; touchpads and high-resolution wheels send
+/// many small events, which add up to one.
+#[derive(Default)]
+pub(super) struct Wheel {
+    rest: f32,
+    at: Option<Instant>,
+}
+
+impl Wheel {
+    pub(super) fn steps(&mut self, ev: &gpui::ScrollWheelEvent) -> i32 {
+        // GPUI reports three lines a notch on Linux and Windows.
+        const LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
+        self.add(match ev.delta {
+            gpui::ScrollDelta::Lines(p) => p.y / LINES,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+        })
+    }
+
+    fn add(&mut self, delta: f32) -> i32 {
+        // Another gesture, or the other way: what was left doesn't count.
+        let idle = self.at.is_none_or(|at| at.elapsed() > Duration::from_millis(500));
+        if idle || self.rest * delta < 0.0 {
+            self.rest = 0.0;
+        }
+        self.at = Some(Instant::now());
+        self.rest += delta;
+        // (Eighths of a notch may not add up to exactly one.)
+        let steps = (self.rest + 0.01 * self.rest.signum()).trunc();
+        self.rest -= steps;
+        steps as i32
+    }
+}
 
 const LIBRARY_LOCKED: &str = "Playlists can't be changed: playlists.json is from a newer MavPlayer or damaged";
 /// Minimum time between seeks while the progress bar is dragged.
@@ -272,6 +313,16 @@ pub struct PlayerView {
     video_hidden: bool,
     /// The window is hidden in the tray ("Play in the background").
     pub hidden_to_tray: bool,
+    /// Keeps the desktop from dimming or locking the screen while a video
+    /// plays (see `tick`).
+    screen_awake: crate::inhibit::SleepInhibitor,
+    pub(super) wheel: Wheel,
+    /// Subtitle files dropped together with the media about to be opened.
+    next_subs: Vec<PathBuf>,
+    /// Where the item being loaded continues from, to say so once it plays.
+    resumed_at: Option<f64>,
+    /// When the resume positions were last saved while playing.
+    resume_save_at: Instant,
     /// When the window last lost the focus (see `in_front`).
     deactivated_at: Option<Instant>,
     /// When to look at the playlist library once more after gaining focus.
@@ -643,6 +694,11 @@ impl PlayerView {
             last_render: Instant::now(),
             video_hidden: false,
             hidden_to_tray: false,
+            screen_awake: crate::inhibit::SleepInhibitor::new(),
+            wheel: Wheel::default(),
+            next_subs: Vec::new(),
+            resumed_at: None,
+            resume_save_at: Instant::now(),
             deactivated_at: None,
             refresh_playlists_at: None,
             settings,
@@ -660,6 +716,12 @@ impl PlayerView {
                 }
             }
         }
+        // For the Audio menu, once startup is out of the way.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |v: &mut Self, cx| v.refresh_audio_devices(cx));
+        })
+        .detach();
         if v.settings.start_fullscreen && !window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -737,8 +799,11 @@ impl PlayerView {
                     self.osd(format!("⚠ {e}"), cx);
                     log::error!("{e}");
                     // Skip unplayable items, but don't loop forever over a broken list.
+                    // One that was to open paused (the last session's, on a drive that
+                    // isn't there now) keeps its place, and nothing starts by itself.
                     let all_failed = self.playlist.items.iter().all(|i| i.failed);
                     if !all_failed
+                        && !self.player.paused()
                         && let Some(n) = self.playlist.next_index(true)
                         && Some(n) != self.playlist.current
                     {
@@ -787,9 +852,7 @@ impl PlayerView {
             }
             it.failed = false;
         }
-        if let Some(src) = &st.source
-            && let Some(pos) = self.resume.get(&src.key()).filter(|_| self.settings.resume_playback)
-        {
+        if let Some(pos) = self.resumed_at.take().filter(|p| *p > 0.5) {
             self.osd(format!("Resumed at {}", super::widgets::format_time(pos)), cx);
         }
         self.ensure_subtitle();
@@ -828,7 +891,7 @@ impl PlayerView {
         };
         let item = self.playlist.items.get(n)?;
         // Discs pick their title interactively; broken items are skipped.
-        if item.failed || matches!(item.source, MediaSource::Dvd { title: 0, .. }) {
+        if item.failed || matches!(item.source, MediaSource::Dvd { title: 0, .. } | MediaSource::Cd { track: 0, .. }) {
             return None;
         }
         Some((n, item.source.clone()))
@@ -896,6 +959,7 @@ impl PlayerView {
             self.ab_loop = (None, None);
             self.sub_delay = 0.0;
             self.load_counter += 1;
+            self.resumed_at = self.resume.get(&src.key()).filter(|_| self.settings.resume_playback);
             self.settings.add_recent(&src);
             if let Some(it) = idx.and_then(|i| self.playlist.items.get(i)) {
                 window.set_window_title(&format!("{} — MavPlayer", it.display_title()));
@@ -925,6 +989,12 @@ impl PlayerView {
             cx.notify();
         }
         self.update_playlist_autohide(window, cx);
+        // A moving picture on screen keeps the screen on. Music, a paused or
+        // finished video and a window that isn't shown let it dim and lock
+        // as usual (no frames come for a window that isn't drawn).
+        self.screen_awake.set(
+            !self.player.paused() && !self.hidden_to_tray && self.last_frame_at.elapsed() < KEEP_AWAKE_AFTER_FRAME,
+        );
         let mut changed = self.update_thumbnails(window.is_fullscreen());
         let current = self.player.state();
         let playlist_shown = self.playlist_shown();
@@ -983,6 +1053,13 @@ impl PlayerView {
             changed = true;
         }
         self.save_volume_soon();
+        if self.resume_save_at.elapsed() >= RESUME_SAVE_INTERVAL {
+            self.resume_save_at = Instant::now();
+            if !self.player.paused() {
+                self.save_current_position();
+                self.resume.save();
+            }
+        }
         if self.refresh_playlists_at.is_some_and(|at| Instant::now() >= at) {
             self.refresh_playlists_at = None;
             self.refresh_playlist_library(cx);
@@ -1792,7 +1869,30 @@ impl PlayerView {
     /// Plays playlist item `idx` because the user chose it (paused instead
     /// if "Start files paused" is on).
     pub fn play_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist.choose(idx);
         self.start_item(idx, true, self.settings.start_paused, window, cx);
+    }
+
+    /// Something is open, or there is something to play.
+    pub fn can_play(&self) -> bool {
+        self.player.is_active() || !self.playlist.items.is_empty()
+    }
+
+    /// Nothing is playing or about to: stopped, or the file couldn't be played.
+    fn is_idle(&self) -> bool {
+        !self.player.is_active() || self.player.with_state(|s| matches!(s.status, Status::Error(_)))
+    }
+
+    /// Play/Pause, wherever it comes from. After Stop, or a file that failed,
+    /// it plays the current item (again).
+    pub fn play_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_idle() {
+            self.player.toggle_pause();
+        } else if self.can_play() && !self.reading_disc && !self.playlist.items.is_empty() {
+            let i = self.playlist.current.unwrap_or(0);
+            self.playlist.choose(i);
+            self.start_item(i, true, false, window, cx);
+        }
     }
 
     /// Moves on to item `idx` by itself (the previous one ended or failed):
@@ -1817,9 +1917,13 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) {
         let Some(item) = self.playlist.items.get(idx).cloned() else { return };
+        let external_subs = std::mem::take(&mut self.next_subs);
         self.thumbnails.waveform.reset();
         self.reset_thumbnails();
         self.save_current_position();
+        if restored_position.is_some() {
+            self.playlist.choose(idx);
+        }
         self.playlist.current = Some(idx);
         self.playlist_selection.select_if_empty(&self.playlist.items, idx);
         self.ab_loop = (None, None);
@@ -1840,11 +1944,14 @@ impl PlayerView {
         self.load_counter += 1;
         // A new load drops whatever was queued in the engine.
         self.armed = None;
+        let start_at = restored_position
+            .unwrap_or_else(|| if self.settings.resume_playback { self.resume.get(&item.source.key()) } else { None });
+        self.resumed_at = start_at;
         if load {
-            let start_at = restored_position.unwrap_or_else(|| {
-                if self.settings.resume_playback { self.resume.get(&item.source.key()) } else { None }
-            });
-            self.player.load(item.source.clone(), LoadOptions { start_at, start_paused: paused, ..Default::default() });
+            self.player.load(
+                item.source.clone(),
+                LoadOptions { start_at, external_subs, start_paused: paused, ..Default::default() },
+            );
         }
         match &item.source {
             // One entry for the whole disc, not one per track.
@@ -1876,9 +1983,21 @@ impl PlayerView {
         let paused = self.player.paused();
         // A DVD played with its menus resumes its title, not the first-play program.
         let dvd_title = st.dvd.as_ref().filter(|d| d.domain == DvdDomain::Title && d.title > 0).map(|d| d.title);
+        // What was picked stays picked: the tracks, and subtitle files (the
+        // one showing first).
+        let mut subs: Vec<(TrackId, PathBuf)> = st
+            .media
+            .iter()
+            .flat_map(|m| m.tracks_of(TrackKind::Subtitle))
+            .filter_map(|t| Some((t.id, t.external_path.clone()?)))
+            .collect();
+        subs.sort_by_key(|(id, _)| Some(*id) != st.selected.subtitle);
+        let external_subs = subs.into_iter().map(|(_, path)| path).collect();
+        let tracks = st.media.is_some().then_some(st.selected);
+        self.resumed_at = None;
         self.player.set_config(self.engine_config());
         self.player
-            .load(src, LoadOptions { start_at: Some(pos), dvd_title, start_paused: paused, ..Default::default() });
+            .load(src, LoadOptions { start_at: Some(pos), dvd_title, external_subs, tracks, start_paused: paused });
         cx.notify();
     }
 
@@ -1889,12 +2008,22 @@ impl PlayerView {
         }
         let append = self.settings.open_mode == crate::settings::OpenMode::Append && !self.playlist.items.is_empty();
         if !append {
-            self.save_current_position();
-            self.playlist.clear();
+            self.replace_playlist();
         }
         let range = self.playlist.add(sources);
         self.probe_playlist(cx);
         self.play_index(range.start, window, cx);
+    }
+
+    /// Empties the playlist for media that replaces it. A playlist the user
+    /// named or linked is saved and left as it is: they go into another one.
+    pub(super) fn replace_playlist(&mut self) {
+        self.save_current_position();
+        self.save_playlist_session(true, false);
+        self.playlist_library.make_room();
+        self.playlist.clear();
+        self.playlist_selection.clear();
+        self.playlist_hovered = None;
     }
 
     /// Media sent by another launch while this window is open.
@@ -1907,10 +2036,7 @@ impl PlayerView {
         match req.mode {
             RunningMode::Enqueue => self.enqueue(req.sources, window, cx),
             RunningMode::Replace => {
-                self.save_current_position();
-                self.playlist.clear();
-                self.playlist_selection.clear();
-                self.playlist_hovered = None;
+                self.replace_playlist();
                 let range = self.playlist.add(req.sources);
                 self.probe_playlist(cx);
                 self.play_index(range.start, window, cx);
@@ -1938,27 +2064,47 @@ impl PlayerView {
         let n = sources.len();
         let range = self.playlist.insert(at, sources);
         self.probe_playlist(cx);
-        if was_empty || !self.player.is_active() {
+        if was_empty || self.is_idle() {
             self.play_index(range.start, window, cx);
         } else {
             self.osd(format!("Added {n} item(s) to the playlist"), cx);
         }
     }
 
-    pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        // A lone subtitle file dropped onto a playing video loads as subtitles.
-        if paths.len() == 1 && self.player.is_active() {
-            let ext = paths[0].extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if engine_sub_ext(&ext) {
-                self.player.add_subtitle_file(&paths[0]);
-                self.remember_subtitles(true);
-                self.osd(format!("Subtitles: {}", paths[0].file_name().unwrap_or_default().to_string_lossy()), cx);
-                return;
-            }
-        }
-        if let Some(d) = paths.first().and_then(|p| p.parent()) {
+    /// The folder file dialogs start in.
+    fn remember_dir(&mut self, path: Option<&PathBuf>) {
+        // (A name that isn't UTF-8 can't be written to the settings.)
+        if let Some(d) = path.and_then(|p| p.parent()).filter(|d| d.to_str().is_some()) {
             self.settings.last_dir = Some(d.to_path_buf());
         }
+    }
+
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // Subtitle files belong to a video: the one playing, or the media
+        // that came with them.
+        let (mut subs, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            engine_sub_ext(&ext) && !p.is_dir()
+        });
+        // The `.sub` of a VobSub pair is its pictures; the `.idx` opens both.
+        let pairs: Vec<PathBuf> = subs.iter().filter(|p| p.extension().is_some_and(|e| e == "idx")).cloned().collect();
+        subs.retain(|p| p.extension().is_none_or(|e| e != "sub") || !pairs.contains(&p.with_extension("idx")));
+        if paths.is_empty() && !subs.is_empty() {
+            if !self.player.is_active() {
+                self.osd("Open a video first", cx);
+                return;
+            }
+            for path in &subs {
+                self.player.add_subtitle_file(path);
+            }
+            self.remember_subtitles(true);
+            let names: Vec<_> =
+                subs.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+            self.osd(format!("Subtitles: {}", names.join(", ")), cx);
+            return;
+        }
+        self.next_subs = subs;
+        self.remember_dir(paths.first());
         let sources = playlist::expand_paths(&paths);
         self.open_sources(sources, window, cx);
     }
@@ -2062,9 +2208,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(d) = paths.first().and_then(|p| p.parent()) {
-            self.settings.last_dir = Some(d.to_path_buf());
-        }
+        self.remember_dir(paths.first());
         let sources = playlist::expand_playlist_paths(&paths);
         if sources.is_empty() {
             if !paths.is_empty() {
@@ -2135,12 +2279,14 @@ impl PlayerView {
         let cfg = self.engine_config();
         let p = path.clone();
         let task = cx.background_executor().spawn(async move { disc::probe_titles(&p, &cfg, 99) });
+        let item = self.current_id();
         cx.spawn_in(window, async move |this, cx| {
             let titles = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 let main = disc::main_title(&titles);
                 v.dvd_titles = Some((path.clone(), titles));
-                if then_play.is_some() {
+                // (Unless something else was opened meanwhile.)
+                if then_play.is_some() && v.current_id() == item {
                     v.reading_disc = false;
                     match main {
                         Some(t) => v.play_dvd_title(path, t, window, cx),
@@ -2151,6 +2297,11 @@ impl PlayerView {
             });
         })
         .detach();
+    }
+
+    /// The current playlist item, to tell later whether it still is.
+    fn current_id(&self) -> Option<u64> {
+        self.playlist.current.and_then(|i| self.playlist.items.get(i)).map(|it| it.id)
     }
 
     /// A whole DVD (title 0) starts at its own menu, unless this build
@@ -2230,9 +2381,13 @@ impl PlayerView {
         self.osd("Reading CD…", cx);
         let d = device.clone();
         let task = cx.background_executor().spawn(async move { engine::cdda::read_toc(&d) });
+        let item = self.playlist.items.get(idx).map(|it| it.id);
         cx.spawn_in(window, async move |this, cx| {
             let toc = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
+                // Something else was opened, or the playlist edited, while the
+                // drive was spinning up.
+                let Some(idx) = v.playlist.current.filter(|_| v.current_id() == item) else { return };
                 v.reading_disc = false;
                 let toc = match toc {
                     Ok(t) => t,
@@ -2276,8 +2431,7 @@ impl PlayerView {
                 i
             }
             None => {
-                self.save_current_position();
-                self.playlist.clear();
+                self.replace_playlist();
                 0
             }
         };
@@ -2288,7 +2442,9 @@ impl PlayerView {
             it.duration = Some(t.duration());
             it.probed = true;
         }
-        self.start_item(range.start + first.min(range.len() - 1), true, paused, window, cx);
+        let first = range.start + first.min(range.len() - 1);
+        self.playlist.choose(first);
+        self.start_item(first, true, paused, window, cx);
     }
 
     pub fn play_dvd_title(&mut self, path: String, title: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -2300,13 +2456,14 @@ impl PlayerView {
                 self.playlist.items[i].title = Some(format!("DVD – Title {title}"));
                 let start_at = if self.settings.resume_playback { self.resume.get(&src.key()) } else { None };
                 let start_paused = self.settings.start_paused;
+                self.resumed_at = start_at;
                 self.player.load(src.clone(), LoadOptions { start_at, start_paused, ..Default::default() });
                 self.settings.add_recent(&src);
                 self.load_counter += 1;
                 window.set_window_title(&format!("DVD – Title {title} — MavPlayer"));
             }
             None => {
-                self.playlist.clear();
+                self.replace_playlist();
                 self.playlist.add(vec![src]);
                 self.play_index(0, window, cx);
             }
@@ -2910,7 +3067,7 @@ impl PlayerView {
 
     pub fn next_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(n) = self.playlist.next_index(true) {
-            self.play_index(n, window, cx);
+            self.start_item(n, true, self.settings.start_paused, window, cx);
         } else {
             self.osd("End of playlist", cx);
         }
@@ -2918,12 +3075,14 @@ impl PlayerView {
 
     pub fn prev_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Like most players: restart the current item unless near its start.
-        if self.player.position() > 5.0 {
+        // (A live stream has no start to go back to.)
+        let restarts = self.player.with_state(|s| s.media.as_ref().is_some_and(|m| m.seekable && !m.is_live));
+        if restarts && self.player.position() > 5.0 {
             self.player.seek(0.0, false, true);
             return;
         }
         if let Some(p) = self.playlist.prev_index() {
-            self.play_index(p, window, cx);
+            self.start_item(p, true, self.settings.start_paused, window, cx);
         }
     }
 
@@ -3006,7 +3165,7 @@ impl PlayerView {
     }
 
     /// Closing the window hides it instead: a file is open (playing or paused).
-    fn hide_on_close(&self, cx: &App) -> bool {
+    pub(super) fn hide_on_close(&self, cx: &App) -> bool {
         self.can_hide_to_tray(cx)
             && self.player.is_active()
             && self.player.with_state(|s| matches!(s.status, Status::Playing | Status::Paused | Status::Loading))
@@ -3121,7 +3280,7 @@ impl PlayerView {
         let big = self.settings.seek_step_large;
         let vstep = self.settings.volume_step / 100.0;
         on!(el,
-            TogglePause => |this, _w, _cx| this.player.toggle_pause(),
+            TogglePause => |this, w, cx| this.play_pause(w, cx),
             DiscUp => |this, _w, cx| this.dvd(DvdCommand::Up, cx),
             DiscDown => |this, _w, cx| this.dvd(DvdCommand::Down, cx),
             DiscLeft => |this, _w, cx| this.dvd(DvdCommand::Left, cx),
@@ -3355,4 +3514,21 @@ mod tests {
 /// Two window sizes are the same, give or take rounding.
 fn near(a: gpui::Size<Pixels>, b: gpui::Size<Pixels>) -> bool {
     (f32::from(a.width) - f32::from(b.width)).abs() + (f32::from(a.height) - f32::from(b.height)).abs() < 4.0
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::Wheel;
+
+    #[test]
+    fn a_notch_is_one_step_however_finely_it_is_reported() {
+        let mut w = Wheel::default();
+        assert_eq!([w.add(1.0), w.add(1.0), w.add(-1.0), w.add(2.0)], [1, 1, -1, 2]);
+        assert_eq!((0..8).map(|_| w.add(0.125)).sum::<i32>(), 1);
+        assert_eq!((0..30).map(|_| w.add(-0.1)).sum::<i32>(), -3);
+        // Turning back starts afresh.
+        w.add(0.9);
+        assert_eq!(w.add(-0.5), 0);
+        assert_eq!(w.add(-0.5), -1);
+    }
 }

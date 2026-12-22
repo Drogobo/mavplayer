@@ -16,9 +16,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const VERSION: u32 = 2;
+/// The playlist there is from the start. Opening files goes on replacing it.
+const DEFAULT_NAME: &str = "Default playlist";
+/// Where opened files go instead of replacing a playlist worth keeping.
+const OPENED_NAME: &str = "Opened files";
+/// How long to leave a playlist file alone that couldn't be written.
+const WRITE_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -252,6 +258,11 @@ pub(crate) struct Slot {
     pub missing: bool,
     items_dirty: bool,
     meta_dirty: bool,
+    /// The name or autosave was changed here (`meta_dirty` alone: the current
+    /// item or position, which must not bring back an old name).
+    name_dirty: bool,
+    /// Writing the file failed: `items_dirty` stays for another try later.
+    write_failed: Option<Instant>,
     /// The file as last read or written here.
     stamp: Stamp,
 }
@@ -272,6 +283,8 @@ impl Slot {
             missing: false,
             items_dirty: false,
             meta_dirty: false,
+            name_dirty: false,
+            write_failed: None,
             stamp: None,
         }
     }
@@ -288,6 +301,16 @@ impl Slot {
     /// Edits not saved yet (autosave off).
     fn unsaved(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.sources != self.saved.sources)
+    }
+
+    /// The items changed and their file can be written (again) now.
+    fn items_due(&self) -> bool {
+        self.items_dirty && self.write_failed.is_none_or(|at| at.elapsed() >= WRITE_RETRY)
+    }
+
+    /// Never saved, and only will be if the user asks for it.
+    fn temporary(&self) -> bool {
+        self.id.is_none() && self.link.is_none() && !self.autosave && !self.items_dirty && !self.meta_dirty
     }
 
     fn file(&self, store: &Store) -> Option<PathBuf> {
@@ -352,7 +375,7 @@ impl Slot {
     /// changed and this window should show them again.
     fn update_from(&mut self, store: &Store, entry: &Entry) -> bool {
         let before = self.saved.clone();
-        if !self.meta_dirty {
+        if !self.name_dirty {
             self.name = entry.name.clone();
             self.autosave = entry.autosave;
         }
@@ -447,7 +470,7 @@ impl Library {
             lib.adopt_orphans();
         }
         if lib.slots.is_empty() {
-            let mut slot = Slot::new("Default playlist".into(), true);
+            let mut slot = Slot::new(DEFAULT_NAME.into(), true);
             // Registered with the first save, so it's there next time even
             // if it stays empty.
             slot.meta_dirty = primary;
@@ -493,6 +516,9 @@ impl Library {
     pub fn capture(&mut self, mut snapshot: Snapshot, exact: bool, manual: bool) {
         snapshot.normalize();
         let slot = &mut self.slots[self.active];
+        if manual {
+            slot.write_failed = None; // asked for: try now
+        }
         if (manual || (slot.autosave && (exact || snapshot.needs_autosave(&slot.saved)))) && slot.saved != snapshot {
             if slot.saved.sources != snapshot.sources && !slot.read_only {
                 slot.items_dirty = true;
@@ -510,6 +536,7 @@ impl Library {
         if slot.autosave != enabled {
             slot.autosave = enabled;
             slot.meta_dirty = true;
+            slot.name_dirty = true;
         }
     }
 
@@ -589,6 +616,7 @@ impl Library {
         let slot = &mut self.slots[self.active];
         slot.name = name;
         slot.meta_dirty = true;
+        slot.name_dirty = true;
     }
 
     /// Explicitly launched media must not replace an already saved playlist.
@@ -601,6 +629,26 @@ impl Library {
             return;
         }
         self.push_temporary("Launch playlist");
+    }
+
+    /// Media opened in the window is about to replace the playlist. One the
+    /// user made (named, or linked to a file) is left as it is, and a
+    /// temporary one takes the media. The default playlist and temporary ones
+    /// are there to be replaced.
+    pub fn make_room(&mut self) {
+        let active = &self.slots[self.active];
+        let empty = active.snapshot().sources.is_empty();
+        if active.link.is_none() && (empty || active.temporary() || active.name == DEFAULT_NAME) {
+            return;
+        }
+        match self.slots.iter().position(|s| s.temporary() && s.name == OPENED_NAME) {
+            Some(i) => {
+                self.slots[i].draft = None;
+                self.slots[i].open = true;
+                self.active = i;
+            }
+            None => self.push_temporary(OPENED_NAME),
+        }
     }
 
     /// A later window starts on an empty playlist of its own, with the rest
@@ -650,7 +698,7 @@ impl Library {
     /// entries, merged into the index as it is on disk now.
     pub fn flush(&mut self) -> io::Result<()> {
         let layout = self.owns_layout && self.layout_dirty;
-        let pending = layout || !self.deleted.is_empty() || self.slots.iter().any(|s| s.items_dirty || s.meta_dirty);
+        let pending = layout || !self.deleted.is_empty() || self.slots.iter().any(|s| s.items_due() || s.meta_dirty);
         if !self.writable || !pending {
             return Ok(());
         }
@@ -674,15 +722,16 @@ impl Library {
         .into_iter()
         .max()
         .unwrap_or(1);
-        for (id, numbered) in self.deleted.drain(..) {
+        for &(id, numbered) in &self.deleted {
             index.playlists.remove(&id);
             if numbered {
                 let _ = std::fs::remove_file(self.store.numbered(id));
             }
         }
         let mut failed = None;
+        let mut saved = Vec::new();
         for slot in &mut self.slots {
-            if !slot.items_dirty && !slot.meta_dirty {
+            if !slot.items_due() && !slot.meta_dirty {
                 continue;
             }
             let id = *slot.id.get_or_insert_with(|| {
@@ -698,17 +747,33 @@ impl Library {
             if new && slot.open && !self.owns_layout && !index.open.contains(&id) {
                 index.open.push(id);
             }
-            if slot.items_dirty
-                && !slot.read_only
-                && let Err(e) = slot.write_items(&self.store)
-            {
-                // Don't try again every second.
-                slot.read_only = true;
-                failed = Some(io::Error::new(e.kind(), format!("{}: {e}", slot.name)));
+            if slot.read_only {
+                slot.items_dirty = false;
+            } else if slot.items_due() {
+                match slot.write_items(&self.store) {
+                    Ok(()) => {
+                        slot.items_dirty = false;
+                        slot.write_failed = None;
+                    }
+                    Err(e) => {
+                        // Not allowed: that won't change by itself. Otherwise
+                        // (a full disk, a share that's away) try again later,
+                        // not every second.
+                        if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) {
+                            slot.read_only = true;
+                            slot.items_dirty = false;
+                        }
+                        slot.write_failed = Some(Instant::now());
+                        failed = Some(io::Error::new(e.kind(), format!("{}: {e}", slot.name)));
+                    }
+                }
             }
-            slot.items_dirty = false;
-            slot.meta_dirty = false;
+            if let Some(theirs) = index.playlists.get(&id).filter(|_| !slot.name_dirty) {
+                slot.name = theirs.name.clone();
+                slot.autosave = theirs.autosave;
+            }
             index.playlists.insert(id, slot.entry());
+            saved.push(slot.uid);
         }
         index.order.retain(|id| index.playlists.contains_key(id));
         for id in self.slots.iter().filter_map(|s| s.id) {
@@ -724,13 +789,19 @@ impl Library {
             let known: Vec<u64> = self.slots.iter().filter_map(|s| s.id).collect();
             let theirs: Vec<u64> = index.open.iter().copied().filter(|id| !known.contains(id)).collect();
             index.open = self.slots.iter().filter(|s| s.open).filter_map(|s| s.id).chain(theirs).collect();
-            self.layout_dirty = false;
         }
         index.open.retain(|id| index.playlists.contains_key(id));
         index.active = index.active.filter(|id| index.playlists.contains_key(id));
         index.version = VERSION;
         index.next_id = next_id;
         write_json(&self.store.index(), &index)?;
+        // Only now: if that failed, all of it is still to be saved.
+        self.deleted.clear();
+        self.layout_dirty = false;
+        for slot in self.slots.iter_mut().filter(|s| saved.contains(&s.uid)) {
+            slot.meta_dirty = false;
+            slot.name_dirty = false;
+        }
         self.index_stamp = if behind { None } else { stamp(&self.store.index()) };
         failed.map_or(Ok(()), Err)
     }
@@ -793,6 +864,81 @@ mod tests {
         // The window always saves absolute paths.
         let path = Path::new("/m").join(name);
         Snapshot { sources: vec![MediaSource::File(path)], current: Some(0), position: Some(position) }
+    }
+
+    fn library(name: &str) -> (PathBuf, Library) {
+        let dir = std::env::temp_dir().join(format!("mavplayer-library-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::load_in(dir.clone(), true);
+        (dir, lib)
+    }
+
+    #[test]
+    fn opened_files_leave_a_named_playlist_alone() {
+        let (dir, mut lib) = library("room");
+        // The default playlist is replaced, as ever.
+        lib.capture(snapshot("film", 1.0), true, false);
+        lib.make_room();
+        assert_eq!(lib.name(), DEFAULT_NAME);
+        lib.create("Road trip".into());
+        lib.capture(snapshot("a", 1.0), true, false);
+        lib.flush().unwrap();
+        lib.make_room();
+        assert_eq!(lib.name(), OPENED_NAME);
+        lib.capture(snapshot("movie", 5.0), true, false);
+        lib.flush().unwrap();
+        // More opened files replace those, also from the named one again.
+        lib.make_room();
+        assert_eq!(lib.slots.len(), 3);
+        lib.switch(1);
+        lib.make_room();
+        assert_eq!((lib.name(), lib.slots.len()), (OPENED_NAME, 3));
+        assert!(lib.snapshot().sources.is_empty());
+        let again = Library::load_in(dir.clone(), true);
+        assert_eq!(again.slots.len(), 2);
+        assert_eq!(again.name(), "Road trip");
+        assert_eq!(again.snapshot().sources, snapshot("a", 0.0).sources);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_a_position_keeps_another_windows_rename() {
+        let (dir, mut a) = library("rename");
+        a.create("Old name".into());
+        a.capture(snapshot("a", 1.0), true, false);
+        a.flush().unwrap();
+        let mut b = Library::load_in(dir.clone(), true);
+        b.rename("New name".into());
+        b.flush().unwrap();
+        a.capture(snapshot("a", 60.0), true, false);
+        a.flush().unwrap();
+        let now = Library::load_in(dir.clone(), true);
+        assert_eq!((now.name(), now.snapshot().position), ("New name", Some(60.0)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again() {
+        let (dir, mut lib) = library("retry");
+        lib.create("List".into());
+        lib.capture(snapshot("a", 1.0), true, false);
+        lib.flush().unwrap();
+        // A folder in the way of the file: writing it fails for now.
+        let file = lib.active_slot().file(&lib.store).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("x")).unwrap();
+        lib.capture(snapshot("b", 1.0), true, false);
+        assert!(lib.flush().is_err());
+        assert!(!lib.active_slot().read_only);
+        std::fs::remove_dir_all(&file).unwrap();
+        // Not at once, but when asked to or after a while.
+        lib.flush().unwrap();
+        assert!(!file.exists());
+        lib.capture(snapshot("b", 1.0), true, true);
+        lib.flush().unwrap();
+        let now = Library::load_in(dir.clone(), true);
+        assert_eq!(now.snapshot().sources, snapshot("b", 0.0).sources);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn files(names: &[&str]) -> Snapshot {

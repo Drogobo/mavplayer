@@ -295,8 +295,11 @@ fn generate(
     let mut frame = Frame::new();
     let mut packet = Packet::new();
     let mut draining = false;
+    // Damaged packets are skipped, as playback does, unless there are only those.
+    let mut damaged = 0;
     loop {
         cancelled(stop)?;
+        anyhow::ensure!(damaged < 5000, "waveform decode: too much damaged data");
         let r = unsafe { ff::avcodec_receive_frame(codec.ctx.0, frame.0) };
         if r >= 0 {
             analysis.add(&mut frame, tb, progress)?;
@@ -305,6 +308,10 @@ fn generate(
         }
         if r == ff::AVERROR_EOF {
             break;
+        }
+        if r == ff::AVERROR_INVALIDDATA {
+            damaged += 1;
+            continue;
         }
         anyhow::ensure!(r == av::EAGAIN && !draining, "waveform decode: {}", av::err_str(r));
         loop {
@@ -318,7 +325,12 @@ fn generate(
             }
             av::check(r, "waveform read")?;
             if packet.stream_index() == stream_index as i32 {
-                av::check(unsafe { ff::avcodec_send_packet(codec.ctx.0, packet.0) }, "waveform packet")?;
+                let r = unsafe { ff::avcodec_send_packet(codec.ctx.0, packet.0) };
+                if r == ff::AVERROR_INVALIDDATA {
+                    damaged += 1;
+                    break;
+                }
+                av::check(r, "waveform packet")?;
                 break;
             }
         }

@@ -227,7 +227,7 @@ fn handle(msg: Incoming, cx: &mut App) {
             None => reopen(req.sources, req.fullscreen, cx),
         },
         Incoming::Urls(urls) => {
-            let sources: Vec<MediaSource> = urls.iter().map(|u| crate::playlist::source_for_arg(u)).collect();
+            let sources: Vec<MediaSource> = urls.iter().flat_map(|u| crate::playlist::sources_for_arg(u)).collect();
             match open {
                 Some(w) => {
                     let _ = w.update(cx, |v, window, cx| {

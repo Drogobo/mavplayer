@@ -16,6 +16,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How often new cache entries make the cache be looked through at most.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Request {
@@ -169,6 +173,8 @@ pub(super) struct TimelineThumbnails {
     maintenance_pending: bool,
     clear_pending: Option<Policy>,
     maintenance_error: bool,
+    /// When the cache was last looked through (`MAINTENANCE_INTERVAL`).
+    maintained: Option<Instant>,
     stats: Option<Stats>,
     completed_path: Option<(PathBuf, bool)>,
 }
@@ -455,7 +461,14 @@ impl TimelineThumbnails {
                 }
             }
         }
-        if self.maintenance_pending {
+        // Each run looks at every file of the cache: after new entries, once a
+        // minute is enough. Clearing it, or a policy or totals not looked at
+        // yet, can't wait.
+        let due = self.clear_pending.is_some()
+            || self.stats.is_none()
+            || self.maintained.is_none_or(|at| at.elapsed() >= MAINTENANCE_INTERVAL);
+        if self.maintenance_pending && due {
+            self.maintained = Some(Instant::now());
             self.maintenance_pending = false;
             let clear = self.clear_pending.take();
             let clear_requested = clear.is_some();

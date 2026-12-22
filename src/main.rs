@@ -6,6 +6,7 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod font_prefetch;
 mod icons;
+mod inhibit;
 mod instance;
 mod integration;
 mod mem;
@@ -64,7 +65,12 @@ fn parse_args() -> Args {
     };
     let mut paths: Vec<PathBuf> = vec![];
     let mut only_files = false;
-    for a in std::env::args().skip(1) {
+    for arg in std::env::args_os().skip(1) {
+        // A file name that isn't UTF-8 is still a file name.
+        let Some(a) = arg.to_str().map(str::to_owned) else {
+            paths.push(PathBuf::from(arg));
+            continue;
+        };
         if !only_files && a.starts_with('-') && a.len() > 1 {
             match a.as_str() {
                 "--" => only_files = true,
@@ -93,7 +99,7 @@ fn parse_args() -> Args {
         if a.contains("://") {
             // Flush pending paths first so command-line order is preserved.
             args.sources.extend(playlist::expand_paths(&std::mem::take(&mut paths)));
-            args.sources.push(playlist::source_for_arg(&a));
+            args.sources.extend(playlist::sources_for_arg(&a));
         } else {
             paths.push(PathBuf::from(a));
         }

@@ -101,7 +101,7 @@ impl AudioBuffer {
             if self.abort.load(Ordering::Acquire) || stop.load(Ordering::Acquire) || live_serial() != c.serial {
                 return false;
             }
-            self.cv.wait_for(&mut g, Duration::from_millis(20));
+            self.cv.wait_for(&mut g, Duration::from_millis(50));
         }
         if c.serial != g.serial {
             return true; // stale, silently dropped
@@ -150,6 +150,12 @@ impl AudioBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.inner.lock().samples == 0
+    }
+
+    /// Wakes a decoder waiting for room, to look at everything again.
+    pub fn kick(&self) {
+        let _g = self.inner.lock();
+        self.cv.notify_all();
     }
 
     pub fn abort(&self) {
@@ -913,10 +919,10 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, tb: ff::AVRational, o
         let dur = n as f64 / rate as f64;
         next_pts = if pts.is_finite() { pts + dur } else { f64::NAN };
 
-        if let Some((target, s)) = *ctx.seek_target.lock()
-            && s == serial
+        if let Some(t) = *ctx.seek_target.lock()
+            && t.audio == serial
             && pts.is_finite()
-            && pts + dur < target
+            && pts + dur < t.pts
         {
             frame.unref();
             continue;

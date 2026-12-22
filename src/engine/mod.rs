@@ -153,6 +153,15 @@ pub struct SeekRequest {
     pub origin: f64,
 }
 
+/// Where an exact seek goes (stream time), and the serial it gave each queue.
+/// They differ once a track was switched, which flushes only that one's queue.
+#[derive(Clone, Copy, Debug)]
+pub struct SeekTarget {
+    pub pts: f64,
+    pub video: i32,
+    pub audio: i32,
+}
+
 /// Everything shared by the threads of one opened file.
 pub struct SessionCtx {
     pub id: u64,
@@ -187,13 +196,16 @@ pub struct SessionCtx {
     pub seek_req: Mutex<Option<SeekRequest>>,
     pub demux_cv: Condvar,
     pub demux_lock: Mutex<()>,
-    /// Exact-seek target: decoders drop frames before it (pts, serial).
-    pub seek_target: Mutex<Option<(f64, i32)>>,
+    /// Exact-seek target: decoders drop frames before it.
+    pub seek_target: Mutex<Option<SeekTarget>>,
     pub seek_display: AtomicF64,
     pub seeking: AtomicBool,
     pub step: AtomicBool,
     pub show_one: AtomicBool,
     pub stepped: AtomicBool,
+    /// Time stamp of the picture on screen (NaN before the first). The clock
+    /// runs on between pictures; frame stepping goes by this.
+    pub shown_pts: AtomicF64,
     pub start_time: AtomicF64,
     pub duration: AtomicF64,
     pub switch_req: Mutex<Vec<(TrackKind, Option<TrackId>)>>,
@@ -304,10 +316,34 @@ impl SessionCtx {
         true
     }
 
+    /// Ends a preloaded session unless it already took over. Returns whether
+    /// it was still waiting; if so it never will.
+    fn cancel_standby(&self) -> bool {
+        let sb = self.standby.lock();
+        let waiting = sb.is_some();
+        if waiting {
+            self.abort.store(true, Ordering::Release);
+        }
+        waiting
+    }
+
     pub fn wake(&self) {
         if self.is_current() {
             (self.shared.wake)();
         }
+    }
+
+    /// Sets the target of the exact seek that just flushed the queues.
+    pub fn set_seek_target(&self, pts: Option<f64>) {
+        *self.seek_target.lock() = pts.map(|pts| SeekTarget { pts, video: self.vq.serial(), audio: self.aq.serial() });
+    }
+
+    /// Wakes every thread that waits because playback is paused or its queue
+    /// is full: something it goes by changed.
+    pub fn wake_threads(&self) {
+        self.frames.kick();
+        self.abuf.kick();
+        self.wake_demuxer();
     }
 
     pub fn wake_demuxer(&self) {
@@ -379,8 +415,13 @@ impl SessionCtx {
 
     pub fn request_seek(&self, req: SeekRequest) {
         let base = if self.seeking.load(Ordering::Acquire) { self.seek_display.get() } else { self.position() };
-        let target = if req.relative { (base + req.target).max(0.0) } else { req.target.max(0.0) };
-        self.seek_display.set(target);
+        let mut target = if req.relative { (base + req.target).max(0.0) } else { req.target.max(0.0) };
+        // Jumps past the end would add up otherwise, and the first one back
+        // wouldn't leave it.
+        let duration = self.duration.get();
+        if duration > 0.0 {
+            target = target.min(duration);
+        }
         // Preserve both the direction and the starting position when
         // converting a relative seek into a coalesced absolute request.
         let abs = SeekRequest {
@@ -390,8 +431,14 @@ impl SessionCtx {
             direction: req.direction,
             origin: if req.relative { base } else { target },
         };
-        *self.seek_req.lock() = Some(abs);
-        self.seeking.store(true, Ordering::Release);
+        {
+            // The demuxer takes the request under this lock and clears
+            // `seeking` when it is done: it must not get there first.
+            let mut slot = self.seek_req.lock();
+            self.seek_display.set(target);
+            self.seeking.store(true, Ordering::Release);
+            *slot = Some(abs);
+        }
         self.wake_demuxer();
     }
 }
@@ -404,6 +451,9 @@ pub struct LoadOptions {
     #[cfg_attr(not(has_dvdnav), allow(dead_code))]
     pub dvd_title: Option<u32>,
     pub external_subs: Vec<PathBuf>,
+    /// The tracks to play instead of the preferred ones: a reload keeps what
+    /// was chosen. An external subtitle means the first of `external_subs`.
+    pub tracks: Option<Selected>,
     pub start_paused: bool,
 }
 
@@ -483,6 +533,7 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
         step: AtomicBool::new(false),
         show_one: AtomicBool::new(false),
         stepped: AtomicBool::new(false),
+        shown_pts: AtomicF64::new(f64::NAN),
         start_time: AtomicF64::new(0.0),
         duration: AtomicF64::new(0.0),
         switch_req: Mutex::new(Vec::new()),
@@ -499,8 +550,11 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
         spu_overlay: Mutex::new(None),
     };
     let speed = controls.speed();
-    ctx.aclk.set_speed(speed);
-    ctx.vclk.set_speed(speed);
+    let paused = controls.paused.load(Ordering::Acquire);
+    for clock in [&ctx.aclk, &ctx.vclk] {
+        clock.set_speed(speed);
+        clock.set_paused(paused);
+    }
     Arc::new(ctx)
 }
 
@@ -581,9 +635,10 @@ impl Player {
     /// Starts playing `source`, replacing whatever was playing.
     pub fn load(&mut self, source: MediaSource, opts: LoadOptions) {
         self.stop_session();
+        // Before the session exists: its clocks start out paused or running.
+        self.controls.paused.store(opts.start_paused, Ordering::Release);
         let ctx = new_session(&self.controls, &self.shared, &source, 0);
         self.shared.current_session.store(ctx.id, Ordering::Release);
-        self.controls.paused.store(opts.start_paused, Ordering::Release);
         {
             let mut st = self.shared.state.lock();
             *st = PlaybackState { status: Status::Loading, source: Some(source.clone()), ..Default::default() };
@@ -607,9 +662,13 @@ impl Player {
         if same {
             return;
         }
-        slot.want = next;
-        if let Some(s) = slot.session.take() {
+        // It may take over at any moment, even after `adopt` looked. Then it
+        // is what plays now: leave it for the next `adopt`.
+        if let Some(s) = slot.session.take_if(|s| s.ctx.cancel_standby()) {
             s.shutdown();
+        }
+        if slot.session.is_none() {
+            slot.want = next;
         }
     }
 
@@ -721,7 +780,7 @@ impl Player {
                     st.status = if paused { Status::Paused } else { Status::Playing };
                 }
             });
-            ctx.wake_demuxer();
+            ctx.wake_threads();
         }
         (self.shared.wake)();
     }
@@ -772,16 +831,21 @@ impl Player {
         if !self.paused() {
             self.set_paused(true);
         }
-        let s = self.session.as_ref().unwrap();
+        let Some(s) = &self.session else { return };
         if forward {
             s.ctx.step.store(true, Ordering::Release);
             s.ctx.stepped.store(true, Ordering::Release);
+            s.ctx.wake_threads();
         } else {
             let fps = self.with_state(|st| st.video.as_ref().map(|v| v.fps).unwrap_or(25.0));
             let fd = if fps > 1.0 { 1.0 / fps } else { 0.04 };
-            let pos = s.ctx.position();
+            // From the picture on screen (or the one on its way there), not
+            // the clock, which is somewhere between two of them.
+            let shown = s.ctx.shown_pts.get() - s.ctx.start_time.get();
+            let pos =
+                if shown.is_finite() && !s.ctx.seeking.load(Ordering::Acquire) { shown } else { s.ctx.position() };
             s.ctx.request_seek(SeekRequest {
-                target: (pos - fd * 1.5).max(0.0),
+                target: (pos - fd).max(0.0),
                 relative: false,
                 precise: true,
                 direction: 0,
@@ -789,7 +853,6 @@ impl Player {
             });
             s.ctx.stepped.store(true, Ordering::Release);
         }
-        let _ = s;
     }
 
     pub fn volume(&self) -> f64 {

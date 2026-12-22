@@ -147,13 +147,9 @@ impl PlayerView {
         let secs = |d: Duration| d.as_secs_f64();
         match ev {
             Event::Play => {
-                if self.player.is_active() {
-                    if self.player.paused() || self.player.with_state(|s| s.status == Status::Ended) {
-                        self.player.toggle_pause();
-                    }
-                } else if !self.playlist.items.is_empty() {
-                    let i = self.playlist.current.unwrap_or(0);
-                    self.play_index(i, window, cx);
+                let playing = self.player.with_state(|s| matches!(s.status, Status::Playing | Status::Loading));
+                if !playing || self.player.paused() {
+                    self.play_pause(window, cx);
                 }
             }
             Event::Pause => {
@@ -161,13 +157,7 @@ impl PlayerView {
                     self.player.set_paused(true);
                 }
             }
-            Event::Toggle => {
-                if self.player.is_active() {
-                    self.player.toggle_pause();
-                } else {
-                    return self.on_media_event(Event::Play, window, cx);
-                }
-            }
+            Event::Toggle => self.play_pause(window, cx),
             Event::Next => self.next_item(window, cx),
             Event::Previous => self.prev_item(window, cx),
             Event::Stop => self.stop(window, cx),
@@ -181,7 +171,7 @@ impl PlayerView {
             }
             Event::SetPosition(MediaPosition(d)) => self.player.seek(secs(d), false, true),
             Event::SetVolume(v) => self.set_volume(v, cx),
-            Event::OpenUri(u) => self.open_sources(vec![crate::playlist::source_for_arg(&u)], window, cx),
+            Event::OpenUri(u) => self.open_sources(crate::playlist::sources_for_arg(&u), window, cx),
             Event::Raise => self.show_window(window, cx),
             Event::Quit => super::shell::quit(cx),
             _ => {}

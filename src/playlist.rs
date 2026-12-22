@@ -178,6 +178,21 @@ impl Playlist {
         self.rebuild_order();
     }
 
+    /// Makes `idx` current because it was picked, not reached by playing on.
+    /// Shuffled, it moves to right after the item before it, so that what
+    /// hasn't played yet is all still to come.
+    pub fn choose(&mut self, idx: usize) {
+        if idx >= self.items.len() || self.current == Some(idx) {
+            return;
+        }
+        if self.shuffle {
+            self.order.retain(|&i| i != idx);
+            let at = self.current.and_then(|c| self.order.iter().position(|&i| i == c)).map_or(0, |p| p + 1);
+            self.order.insert(at, idx);
+        }
+        self.current = Some(idx);
+    }
+
     fn rebuild_order(&mut self) {
         let n = self.items.len();
         self.order = (0..n).collect();
@@ -668,6 +683,16 @@ pub fn source_for_arg(arg: &str) -> MediaSource {
     source_for_path(Path::new(arg))
 }
 
+/// What an argument or a URL from the desktop stands for. A folder or a
+/// playlist given as `file://…` opens like one given by its path.
+pub fn sources_for_arg(arg: &str) -> Vec<MediaSource> {
+    match file_uri_path(arg) {
+        Some(p) => expand_paths(&[p]),
+        None if !arg.contains("://") => expand_paths(&[PathBuf::from(arg)]),
+        None => vec![source_for_arg(arg)],
+    }
+}
+
 /// `cdda://[TRACK][/DEVICE]` (track 0 or none: the whole disc), plus the
 /// desktop's `cdda://sr0/…` form (GIO), which names the drive first.
 fn cdda_source(rest: &str) -> MediaSource {
@@ -747,8 +772,21 @@ pub fn read_playlist_file(path: &Path) -> std::io::Result<PlaylistFile> {
         if e.contains("://") {
             source_for_arg(e)
         } else {
-            let p = Path::new(e);
-            source_for_path(&if p.is_absolute() { p.to_path_buf() } else { base.join(p) })
+            let full = |e: &str| {
+                let p = Path::new(e);
+                if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
+            };
+            let path = full(e);
+            // Written elsewhere: with Windows' separators, or as a URL
+            // reference (`My%20Song.mp3`). Only if there is no such file.
+            if e.contains(['\\', '%']) && !path.exists() {
+                let slashes = if cfg!(windows) { e.to_string() } else { e.replace('\\', "/") };
+                let decoded = crate::engine::percent_decode(&slashes);
+                if let Some(found) = [slashes, decoded].iter().map(|e| full(e)).find(|p| p.exists()) {
+                    return source_for_path(&found);
+                }
+            }
+            source_for_path(&path)
         }
     };
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -815,6 +853,52 @@ mod tests {
 
     fn names(p: &Playlist) -> Vec<String> {
         p.items.iter().map(|i| i.source.display_name()).collect()
+    }
+
+    #[test]
+    fn shuffle_plays_everything_from_the_item_picked() {
+        for seed in 1..40 {
+            let mut p = Playlist::new(RepeatMode::Off, true);
+            p.rng = seed;
+            p.add((0..12).map(|n| MediaSource::File(PathBuf::from(format!("{n}")))).collect());
+            p.choose(0);
+            let mut heard = HashSet::from([0]);
+            // Halfway through, another one is picked.
+            for step in 0.. {
+                if step == 5 {
+                    let pick = (0..12).find(|i| !heard.contains(i)).unwrap();
+                    let before = p.current;
+                    p.choose(pick);
+                    assert!(heard.insert(pick));
+                    assert_eq!(p.prev_index(), before);
+                }
+                let Some(n) = p.next_index(false) else { break };
+                assert!(heard.insert(n), "{n} played twice");
+                p.current = Some(n);
+            }
+            assert_eq!(heard.len(), 12);
+        }
+    }
+
+    #[test]
+    fn playlists_from_other_systems_find_their_files() {
+        let dir = std::env::temp_dir().join(format!("mavplayer-m3u-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Music")).unwrap();
+        for f in ["Music/a song.mp3", "100%25.mp3", "b.mp3"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let list = dir.join("l.m3u");
+        std::fs::write(&list, "Music\\a song.mp3\nMusic/a%20song.mp3\n100%25.mp3\nb.mp3\ngone%20.mp3\n").unwrap();
+        let want: Vec<_> = ["Music/a song.mp3", "Music/a song.mp3", "100%25.mp3", "b.mp3", "gone%20.mp3"]
+            .iter()
+            .map(|f| MediaSource::File(dir.join(f)))
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(parse_playlist_file(&list), want);
+        // The same playlist as a URL from the desktop.
+        #[cfg(unix)]
+        assert_eq!(sources_for_arg(&format!("file://{}", list.display())), want);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

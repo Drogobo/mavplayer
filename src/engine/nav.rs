@@ -849,6 +849,9 @@ impl Nav {
         g.rebase = true;
         g.last_e_ptm = None;
         g.offsets.clear();
+        // The segment's demuxer counts bytes from 0 again, and the offsets
+        // are looked up by its packets' positions.
+        g.pos = 0;
         for _ in 0..100_000 {
             if !g.stash.is_empty() || g.pending.is_some() {
                 break;
@@ -1277,8 +1280,10 @@ fn flush_all(ctx: &SessionCtx) {
     ctx.vq.flush();
     ctx.aq.flush();
     ctx.sq.flush();
+    ctx.subs.drop_open_ended();
     ctx.abuf.flush(ctx.aq.serial());
-    *ctx.seek_target.lock() = None;
+    ctx.set_seek_target(None);
+    ctx.frames.kick();
 }
 
 fn stop_component(ctx: &SessionCtx, kind: TrackKind, c: Component) {
@@ -1531,14 +1536,14 @@ fn play_segment(
             if info.seekable && nav.seek(target) {
                 reset_inner(&seg.inner, true);
                 flush_all(ctx);
-                let serial = ctx.vq.serial().max(ctx.aq.serial());
-                *ctx.seek_target.lock() = if req.precise { Some((target, serial)) } else { None };
+                ctx.set_seek_target(req.precise.then_some(target));
                 ctx.vclk.set(target, ctx.vq.serial());
                 ctx.eof.store(false, Ordering::Release);
                 queued_to = [f64::NAN; 2];
                 phase = Phase::Reading;
                 if ctx.paused() {
                     ctx.show_one.store(true, Ordering::Release);
+                    ctx.frames.kick();
                 }
                 if comps.video.is_none() || !ctx.video_active.load(Ordering::Acquire) {
                     ctx.seeking.store(false, Ordering::Release);
@@ -1828,7 +1833,7 @@ fn update_buffering(ctx: &SessionCtx, has_audio: bool) {
     if ctx.is_current()
         && let Some(mut st) = ctx.shared.state.try_lock()
     {
-        let empty = (has_audio && ctx.aq.len() == 0 && ctx.abuf.is_empty()) && !ctx.eof.load(Ordering::Acquire);
+        let empty = super::demux::starved(ctx, has_audio);
         st.buffering = empty && !ctx.paused();
         st.seeking = ctx.seeking.load(Ordering::Acquire);
     }

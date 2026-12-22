@@ -720,7 +720,9 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
                     ctx.redo_cover();
                 }
             }
-            ctx.frames.wait(Duration::from_millis(10));
+            // A new picture ends the wait; the rest can take a moment. (Music
+            // with cover art spends the whole track here.)
+            ctx.frames.wait(Duration::from_millis(50));
             continue;
         };
         if fserial != serial {
@@ -786,7 +788,17 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             }
             // Keep the next picture converted so un-pausing is instant.
             ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
-            std::thread::sleep(Duration::from_millis(10));
+            if paused {
+                // Unpausing, stepping and seeking all kick the queue.
+                ctx.frames.idle(Duration::from_millis(50), || {
+                    !ctx.paused()
+                        || ctx.step.load(Ordering::Acquire)
+                        || ctx.show_one.load(Ordering::Acquire)
+                        || ctx.vq.serial() != serial
+                });
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             frame_timer = now();
             continue;
         }
@@ -855,6 +867,12 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
         };
         if vf.pts.is_finite() {
             ctx.vclk.set(vf.pts, vf.serial);
+            ctx.shown_pts.set(vf.pts);
+            // Stepping moves the picture but no sound: take the position (and
+            // where playback goes on from) along.
+            if step && ctx.video_active.load(Ordering::Acquire) {
+                ctx.aclk.set(vf.pts, ctx.aq.serial());
+            }
         }
         last = Some((vf.pts, vf.duration, vf.serial));
         if image.is_some() || look.2 {

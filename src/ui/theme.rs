@@ -93,10 +93,15 @@ impl Theme {
     }
 
     pub fn resolve(mode: ThemeMode, window: &Window) -> Self {
+        Self::of(mode, window.appearance())
+    }
+
+    /// The theme for `mode` on a desktop that looks like `system`.
+    pub fn of(mode: ThemeMode, system: WindowAppearance) -> Self {
         let dark = match mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
-            ThemeMode::System => matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+            ThemeMode::System => matches!(system, WindowAppearance::Dark | WindowAppearance::VibrantDark),
         };
         if dark { Self::dark() } else { Self::light() }
     }
