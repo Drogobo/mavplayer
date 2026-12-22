@@ -132,6 +132,13 @@ impl TextInput {
         cx.emit(InputEvent::Cancel);
     }
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.click_count >= 2 {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+            self.is_selecting = false;
+            cx.notify();
+            return;
+        }
         self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);

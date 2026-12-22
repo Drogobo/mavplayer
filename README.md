@@ -74,7 +74,7 @@ and Windows package (not yet on macOS):
 **Audio**: native PipeWire output on Linux; output device and channel layout selection (stereo through 7.1),
 10-band equalizer with presets, volume normalization, night mode (dynamic range
 compression), stereo widening, channel swap, karaoke, audio delay, volume up to
-150 %.
+150 %, or up to 500 % by clicking the percentage and typing it.
 
 **Subtitles**: embedded text, ASS/SSA, PGS, VobSub and DVB subtitles; external
 SRT, ASS, SSA, VTT, SUB and more, loaded automatically when they sit next to the

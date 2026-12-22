@@ -63,6 +63,10 @@ use std::thread::JoinHandle;
 /// How long audio must have run dry before video takes over the clock.
 const AUDIO_DRY_HANDOVER: f64 = 0.3;
 
+/// The loudest volume there is (1.0 = 100%). The slider, keys and wheel stop
+/// at `Settings::max_volume`; only a typed volume goes up to this.
+pub const MAX_VOLUME: f64 = 5.0;
+
 /// An `f64` stored in an `AtomicU64`.
 pub struct AtomicF64(AtomicU64);
 impl AtomicF64 {
@@ -858,11 +862,11 @@ impl Player {
     pub fn volume(&self) -> f64 {
         self.controls.volume.get()
     }
-    /// Volume as a linear 0.0..=1.5 scale (1.0 = 100%).
+    /// Volume as a linear 0.0..=[`MAX_VOLUME`] scale (1.0 = 100%).
     pub fn set_volume(&self, v: f64) {
         // `clamp` passes NaN through, which would silence (or corrupt) every sample.
         if v.is_finite() {
-            self.controls.volume.set(v.clamp(0.0, 1.5));
+            self.controls.volume.set(v.clamp(0.0, MAX_VOLUME));
         }
     }
     /// Silences output (with a fade) without changing the mute setting.

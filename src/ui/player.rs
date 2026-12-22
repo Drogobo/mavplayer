@@ -2670,11 +2670,16 @@ impl PlayerView {
         e
     }
 
-    /// Swaps the volume percentage for a text field (double-click on it).
+    /// The volume as the text field shows it, in percent.
+    fn volume_text(&self) -> String {
+        format!("{:.0}", self.player.volume() * 100.0)
+    }
+
+    /// Swaps the volume percentage for a text field (click on it).
     pub fn start_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.input("volume", "%", window, cx);
         let t = self.theme;
-        let pct = format!("{:.0}", self.player.volume() * 100.0);
+        let pct = self.volume_text();
         input.update(cx, |i, cx| {
             i.colors = (t.text, t.text_disabled, t.accent_soft, t.accent);
             i.set_text(pct, cx);
@@ -2688,7 +2693,8 @@ impl PlayerView {
     }
 
     /// Ends volume editing; `apply` sets the typed percentage (Enter / blur),
-    /// otherwise it is discarded (Escape).
+    /// otherwise it is discarded (Escape). A typed volume may go above the
+    /// maximum in Preferences, up to `engine::MAX_VOLUME`.
     pub fn finish_volume_edit(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing_volume {
             return;
@@ -2698,7 +2704,9 @@ impl PlayerView {
         if apply {
             let text = self.inputs.get("volume").map(|i| i.read(cx).text()).unwrap_or_default();
             match parse_volume(&text) {
-                Some(pct) => self.set_volume(pct / 100.0, cx),
+                // Left as it was: don't round the volume or unmute.
+                Some(_) if text == self.volume_text() => {}
+                Some(pct) => self.apply_volume(pct / 100.0, cx),
                 None => self.osd("Type a volume like 80 or 80%", cx),
             }
         }
@@ -2899,14 +2907,21 @@ impl PlayerView {
         self.select_track(kind, next, cx);
     }
 
+    /// Sets the volume (1.0 = 100%), up to the maximum set in Preferences.
     pub fn set_volume(&mut self, v: f64, cx: &mut Context<Self>) {
         // Media-key clients (MPRIS) can send anything, NaN included.
         if !v.is_finite() {
             return;
         }
-        let max = self.settings.max_volume as f64 / 100.0;
-        let v = v.clamp(0.0, max);
+        // A typed volume may be above the maximum: turning it up from there
+        // must not drop it back.
+        let max = (self.settings.max_volume as f64 / 100.0).max(self.player.volume());
+        self.apply_volume(v.clamp(0.0, max), cx);
+    }
+
+    fn apply_volume(&mut self, v: f64, cx: &mut Context<Self>) {
         self.player.set_volume(v);
+        let v = self.player.volume();
         self.player.set_muted(false);
         self.settings.volume = v;
         self.osd(format!("Volume {:.0}%", v * 100.0), cx);

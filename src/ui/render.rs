@@ -1772,13 +1772,11 @@ impl PlayerView {
                                     .text_color(t.text_dim)
                                     .cursor_pointer()
                                     .child(format!("{:.0}%", vol * 100.0))
-                                    .tooltip(tooltip("Double-click to type a volume", t))
+                                    .tooltip(tooltip("Click to type a volume, even above the maximum", t))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
-                                        if ev.click_count() >= 2 {
-                                            this.start_volume_edit(window, cx);
-                                        }
+                                        this.start_volume_edit(window, cx);
                                     }))
                                     .into_any_element(),
                             },

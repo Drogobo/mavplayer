@@ -2163,7 +2163,7 @@ impl PlayerView {
                     ))
                     .child(self.row(
                         "Maximum volume",
-                        Some("Above 100 % amplifies quiet media"),
+                        Some("Above 100 % amplifies quiet media. Click the volume to type a higher one"),
                         self.stepper(
                             "vmax",
                             format!("{} %", s.max_volume),
