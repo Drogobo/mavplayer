@@ -36,9 +36,9 @@ one click away.
 - Opening files while MavPlayer is open can start a new window, or add to the
   open window's playlist (and play), or replace it: your choice in settings.
 - Optionally keeps running in the system tray when you close the window
-  (Preferences ▸ Playback, off by default), so the next file you open plays
+  (Preferences ▸ General, off by default), so the next file you open plays
   almost instantly. Click the tray icon to open the window; quit from its menu.
-- Optionally plays in the background (Preferences ▸ Playback, off by default):
+- Optionally plays in the background (Preferences ▸ General, off by default):
   closing the window while a file is open hides it in the tray and playback
   goes on. The tray icon's menu has Play/Pause, Previous and Next; clicking
   the icon shows or hides the window. Media ▸ Hide to Tray (Ctrl+W) does the
@@ -53,7 +53,7 @@ one click away.
   across them; the playlist can be filtered, and several items selected and
   dragged together. Chapters can show thumbnails too.
 - Thumbnails and waveforms are kept in an on-disk cache, limited in size and
-  age (Preferences).
+  age (Preferences ▸ Storage).
 
 **Video**: aspect ratio override, crop, zoom, rotate and flip, brightness /
 contrast / saturation / gamma / hue, sharpen, denoise, grayscale, invert.

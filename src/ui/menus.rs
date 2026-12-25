@@ -11,6 +11,7 @@ use super::actions::*;
 use super::dialogs::Dialog;
 use super::menu::MenuItem as M;
 use super::player::{ASPECTS, PlayerView, SPEEDS};
+use super::preferences::Page;
 use super::widgets::format_time;
 use crate::engine::{self, Anime4KMode, DvdCommand, DvdDomain, DvdMenu, MediaSource, Rotation, TrackKind, Upscaler};
 use crate::icons::Icon;
@@ -497,7 +498,7 @@ impl PlayerView {
         }
         items.push(M::Separator);
         items.push(M::action("Upscaling Settings…", |this, w, cx| {
-            this.show_dialog(Dialog::Settings(super::dialogs::VIDEO_TAB), w, cx)
+            this.show_dialog(Dialog::Settings(Page::Video), w, cx)
         }));
         items
     }

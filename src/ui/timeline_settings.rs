@@ -225,16 +225,21 @@ impl PlayerView {
             .when(enabled, |d| d.cursor_pointer().on_click(cx.listener(run)))
     }
 
-    pub(super) fn timeline_cards(&self, choices: &[V], fullscreen: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn timeline_cards(
+        &self,
+        choices: &[V],
+        columns: usize,
+        current: Option<V>,
+        fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let s = &self.settings;
         let t = self.theme;
-        let current = s.timeline_visualization(fullscreen);
-        let explicit = !fullscreen || s.timeline_fullscreen_visualization.is_some();
         let mut list = div().flex().flex_col().gap_1();
-        for (row, pair) in choices.chunks(2).enumerate() {
+        for (row, pair) in choices.chunks(columns).enumerate() {
             let mut line = div().flex().gap_1();
             for (col, &mode) in pair.iter().enumerate() {
-                let selected = explicit && current == mode;
+                let selected = current == Some(mode);
                 let enabled = mode == V::None || mode.available(s.timeline_thumbnails, s.timeline_waveform) != V::None;
                 line = line.child(
                     div()
@@ -276,6 +281,8 @@ impl PlayerView {
         let s = &self.settings;
         let fs = window.is_fullscreen();
         let visible = s.visualization_enabled(fs);
+        // None is marked in fullscreen while it uses the window's.
+        let current = (!fs || s.timeline_fullscreen_visualization.is_some()).then(|| s.timeline_visualization(fs));
         let height = s.visualization_height(fs);
         let opacity = s.visualization_opacity(fs);
         let min_height = s.timeline_filmstrip_min_height.clamp(12, height);
@@ -313,9 +320,9 @@ impl PlayerView {
             ));
         }
         body = body
-            .child(self.timeline_cards(&MAIN, fs, cx))
+            .child(self.timeline_cards(&MAIN, 2, current, fs, cx))
             .child(heading("VIDEO BARCODES", t))
-            .child(self.timeline_cards(&BARCODES, fs, cx))
+            .child(self.timeline_cards(&BARCODES, 2, current, fs, cx))
             .child(heading("APPEARANCE", t));
         let slider_label = |text: &'static str, value: String| {
             div().flex().justify_between().text_size(px(12.)).child(text).child(value)

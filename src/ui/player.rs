@@ -4,6 +4,7 @@
 use super::actions::*;
 use super::dialogs::Dialog;
 use super::menu::OpenMenu;
+use super::preferences::Page;
 use super::text_input::{InputEvent, TextInput};
 use super::theme::Theme;
 use super::tray::{TrayEvent, TrayState};
@@ -263,6 +264,7 @@ pub struct PlayerView {
     /// Scroll positions of the dialog areas that draw a scrollbar.
     pub modal_scroll: gpui::ScrollHandle,
     pub options_scroll: gpui::ScrollHandle,
+    pub tabs_scroll: gpui::ScrollHandle,
     pub dvd_titles: Option<(String, Vec<DvdTitle>)>,
     /// What the Open Disc dialog found in the selected drive or image
     /// (`None` while it is being read).
@@ -667,6 +669,7 @@ impl PlayerView {
             shortcut_note: None,
             modal_scroll: gpui::ScrollHandle::new(),
             options_scroll: gpui::ScrollHandle::new(),
+            tabs_scroll: gpui::ScrollHandle::new(),
             dvd_titles: None,
             disc_scan: None,
             reading_disc: false,
@@ -3196,7 +3199,7 @@ impl PlayerView {
             let msg = if self.settings.tray_playback {
                 "No system tray to hide in"
             } else {
-                "Turn on “Play in the background” in Preferences → Playback first"
+                "Turn on “Play in the background” in Preferences → General first"
             };
             self.osd(msg, cx);
             return;
@@ -3385,7 +3388,7 @@ impl PlayerView {
             },
             SavePlaylist => |this, w, cx| this.save_playlist(w, cx),
             OpenPlaylistFile => |this, w, cx| this.prompt_open_playlist_file(w, cx),
-            ShowPreferences => |this, w, cx| this.show_dialog(Dialog::Settings(0), w, cx),
+            ShowPreferences => |this, w, cx| this.show_dialog(Dialog::Settings(Page::General), w, cx),
             ShowEffects => |this, w, cx| this.show_dialog(Dialog::Effects(0), w, cx),
             TogglePlaylist => |this, w, cx| this.toggle_playlist(w, cx),
             PlaylistFocus => |this, w, cx| this.playlist_focus_list(w, cx),
@@ -3439,7 +3442,7 @@ impl PlayerView {
             ZoomOut => |this, _w, cx| { this.zoom = (this.zoom / 1.1).max(0.25); let z = this.zoom; this.osd(format!("Zoom {:.0}%", z * 100.0), cx) },
             ZoomReset => |this, _w, cx| { this.zoom = 1.0; this.aspect = Aspect::Auto; this.osd("Zoom reset", cx) },
             FitWindow => |this, w, cx| this.fit_window(false, w, cx),
-            ShowShortcuts => |this, w, cx| this.show_dialog(Dialog::Settings(super::dialogs::SHORTCUTS_TAB), w, cx),
+            ShowShortcuts => |this, w, cx| this.show_dialog(Dialog::Settings(Page::Shortcuts), w, cx),
             ShowAbout => |this, w, cx| this.show_dialog(Dialog::About, w, cx),
             CloseOverlay => |this, w, cx| {
                 if this.menu.is_some() && this.dialog.is_none() && !this.editing_volume {

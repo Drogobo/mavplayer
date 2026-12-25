@@ -16,6 +16,7 @@ pub mod menus;
 pub mod picture;
 pub mod player;
 mod playlist_thumbnails;
+mod preferences;
 pub mod render;
 pub mod shell;
 pub mod text_input;

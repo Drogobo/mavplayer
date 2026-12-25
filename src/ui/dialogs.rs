@@ -1,19 +1,14 @@
-//! Modal dialogs: preferences, effects, media info, open URL / disc, etc.
+//! Modal dialogs (Preferences' pages are in `preferences.rs`): effects, media info, open URL / disc, etc.
 
 use super::keymap::{self, Command};
 use super::menu::MenuItem as M;
 use super::player::{ModalDragOrigin, PlayerView};
+use super::preferences::Page;
 use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, parse_time, scrollbar};
-use crate::engine::{
-    self, Anime4KMode, Anime4KQuality, AudioFx, ChannelMode, Deinterlace, EQ_BANDS, HwDecode, ScaleQuality, TrackKind,
-    Upscaler, VideoAdjust, disc,
-};
+use crate::engine::{self, AudioFx, EQ_BANDS, TrackKind, VideoAdjust, disc};
 use crate::icons::Icon;
 use crate::playlist;
-use crate::settings::{
-    BUNDLED_SUB_FONT_FAMILY, BarControl, DEFAULT_SUB_FONT_FAMILY, IconTheme, OpenMode, RunningMode, ScrollAction,
-    SeekDragMode, SubPosition, SubStyle, ThemeMode,
-};
+use crate::settings::{BUNDLED_SUB_FONT_FAMILY, DEFAULT_SUB_FONT_FAMILY};
 use gpui::{
     AnyElement, ClickEvent, Context, Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Resource,
     SharedString, Window, canvas, deferred, div, img, prelude::*, px, relative,
@@ -21,7 +16,7 @@ use gpui::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dialog {
-    Settings(usize),
+    Settings(Page),
     Effects(usize),
     MediaInfo,
     OpenUrl,
@@ -35,24 +30,17 @@ pub enum Dialog {
     Integrate,
 }
 
-const SETTINGS_TABS: &[&str] = &[
-    "Interface",
-    "Playback",
-    "Video",
-    "Audio",
-    "Thumbnails",
-    "Subtitles",
-    "Keyboard Shortcuts",
-    "Network & Discs",
-    "Advanced",
-];
-/// The Preferences category with decoding and scaling.
-pub const VIDEO_TAB: usize = 2;
-/// The Preferences category for thumbnails, waveforms, album art and the timeline.
-pub const THUMBNAILS_TAB: usize = 4;
-/// The Preferences category that lists (and edits) every keyboard shortcut.
-pub const SHORTCUTS_TAB: usize = 6;
 const EFFECT_TABS: &[&str] = &["Equalizer", "Audio Effects", "Picture", "Synchronization"];
+
+/// The category list of a tabbed dialog.
+pub(super) struct Tabs<'a> {
+    pub names: &'a [&'a str],
+    /// The categories with a line above them.
+    pub groups: &'a [usize],
+    pub current: usize,
+    /// The dialog that shows a category.
+    pub make: fn(usize) -> Dialog,
+}
 
 pub const EQ_PRESETS: &[(&str, [f32; 10])] = &[
     ("Flat", [0.0; 10]),
@@ -76,6 +64,7 @@ impl PlayerView {
         // Preserve the position when switching Preferences tabs.
         if self.dialog.is_none() {
             self.modal_offset = (0.0, 0.0);
+            self.tabs_scroll.set_offset(gpui::Point::default());
         }
         self.modal_drag_origin = None;
         self.menu = None;
@@ -113,7 +102,7 @@ impl PlayerView {
                 input.update(cx, |i, cx| i.set_text(now, cx));
                 window.focus(&input.focus_handle(cx));
             }
-            Dialog::Settings(tab) => {
+            Dialog::Settings(page) => {
                 for (k, v, ph) in [
                     ("audio_langs", self.settings.audio_langs.clone(), "e.g. en, ja"),
                     ("sub_langs", self.settings.sub_langs.clone(), "e.g. en, fr"),
@@ -125,7 +114,7 @@ impl PlayerView {
                 }
                 self.refresh_audio_devices(cx);
                 self.capturing_key = None;
-                if tab == SHORTCUTS_TAB {
+                if page == Page::Shortcuts {
                     let input = self.input("shortcut_search", "Search commands or keys", window, cx);
                     input.update(cx, |i, cx| i.set_text(String::new(), cx));
                     self.shortcut_note = None;
@@ -294,12 +283,12 @@ impl PlayerView {
     /// the right. The two columns scroll independently: GPUI scrolls every
     /// scroll container under the pointer at once, so the body must not sit
     /// inside the modal's own scroll area.
-    fn tabbed_modal(
+    pub(super) fn tabbed_modal(
         &self,
         title: &str,
         width: f32,
         height: f32,
-        (names, current, make): (&[&str], usize, fn(usize) -> Dialog),
+        tabs: Tabs,
         content: gpui::Div,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -319,28 +308,22 @@ impl PlayerView {
             )
             .child(scrollbar("options-bar", &self.options_scroll, self.theme))
             .into_any_element();
-        self.tabbed_pane(title, width, height, (names, current, make), pane, cx)
+        self.tabbed_pane(title, width, height, tabs, pane, cx)
     }
 
     /// A tabbed modal whose right-hand side lays itself out (and scrolls
     /// whatever part of it should scroll).
-    fn tabbed_pane(
+    pub(super) fn tabbed_pane(
         &self,
         title: &str,
         width: f32,
         height: f32,
-        (names, current, make): (&[&str], usize, fn(usize) -> Dialog),
+        tabs: Tabs,
         pane: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (width, height) = self.tabbed_size(width, height);
-        let body = div()
-            .flex()
-            .h(px(height))
-            .min_h_0()
-            .child(self.tabs(names, current, make, cx))
-            .child(pane)
-            .into_any_element();
+        let body = div().flex().h(px(height)).min_h_0().child(self.tabs(tabs, cx)).child(pane).into_any_element();
         self.modal_impl(title, width, body, None, true, cx)
     }
 
@@ -540,7 +523,7 @@ impl PlayerView {
         .into_any_element()
     }
 
-    fn section(&self, title: &str) -> AnyElement {
+    pub(super) fn section(&self, title: &str) -> AnyElement {
         div()
             .pt_4()
             .pb_1()
@@ -551,32 +534,18 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn row(&self, label: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
-        self.aligned_row(label, desc, control, false)
+    pub(super) fn row(&self, label: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
+        self.option_row(label, desc, control, false)
     }
 
-    fn aligned_row(&self, label: &str, desc: Option<&str>, control: AnyElement, top: bool) -> AnyElement {
-        self.option_row(label, desc, control, top, true, false)
-    }
-
-    /// A settings row. A disabled row keeps its layout and is only dimmed;
-    /// a nested row is indented under the option it depends on.
-    fn option_row(
-        &self,
-        label: &str,
-        desc: Option<&str>,
-        control: AnyElement,
-        top: bool,
-        enabled: bool,
-        nested: bool,
-    ) -> AnyElement {
+    /// A settings row; a nested one is indented under the option it depends on.
+    pub(super) fn option_row(&self, label: &str, desc: Option<&str>, control: AnyElement, nested: bool) -> AnyElement {
         let t = self.theme;
         // No explicit width: a percentage width turns off the column's stretch,
         // and inside the scroll area it can resolve to the content width.
         div()
             .flex()
-            .when(top, |d| d.items_start())
-            .when(!top, |d| d.items_center())
+            .items_center()
             .gap_4()
             .py_2()
             .when(nested, |d| d.pl_5())
@@ -588,17 +557,16 @@ impl PlayerView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(!enabled, |d| d.opacity(0.45))
                     .child(div().text_size(px(13.)).child(label.to_string()))
                     .when_some(desc, |d, s| {
                         d.child(div().text_size(px(11.)).text_color(t.text_dim).child(s.to_string()))
                     }),
             )
-            .child(div().flex_none().when(!enabled, |d| d.opacity(0.45)).child(control))
+            .child(div().flex_none().child(control))
             .into_any_element()
     }
 
-    fn toggle(
+    pub(super) fn toggle(
         &self,
         id: impl Into<SharedString>,
         on: bool,
@@ -624,7 +592,7 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn toggle_row(
+    pub(super) fn toggle_row(
         &self,
         id: &str,
         label: &str,
@@ -636,337 +604,8 @@ impl PlayerView {
         self.row(label, desc, self.toggle(format!("tg-{id}"), on, f, cx))
     }
 
-    /// A switch that can be disabled (it then shows the stored value but
-    /// doesn't react) and nested under the option it depends on.
-    #[allow(clippy::too_many_arguments)]
-    fn option_toggle(
-        &self,
-        id: &str,
-        label: &str,
-        desc: &str,
-        on: bool,
-        enabled: bool,
-        nested: bool,
-        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let control = if enabled {
-            self.toggle(format!("tg-{id}"), on, f, cx)
-        } else {
-            let t = self.theme;
-            div()
-                .w(px(40.))
-                .h(px(22.))
-                .rounded_full()
-                .p(px(3.))
-                .flex()
-                .bg(if on { t.accent } else { t.track })
-                .when(on, |d| d.justify_end())
-                .child(div().size(px(16.)).rounded_full().bg(gpui::white()).shadow_sm())
-                .into_any_element()
-        };
-        self.option_row(label, Some(desc), control, false, enabled, nested)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn option_choice<T: Clone + PartialEq + 'static>(
-        &self,
-        id: &str,
-        label: &str,
-        desc: &str,
-        options: Vec<(String, T)>,
-        current: T,
-        enabled: bool,
-        f: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let control = if enabled {
-            self.choice(id, options, current, f, cx)
-        } else {
-            let text = options.iter().find(|(_, v)| *v == current).map(|(l, _)| l.clone()).unwrap_or_default();
-            div().text_size(px(13.)).child(text).into_any_element()
-        };
-        self.option_row(label, Some(desc), control, false, enabled, false)
-    }
-
-    fn timeline_visualization_row(&self, fullscreen: bool, cx: &mut Context<Self>) -> AnyElement {
-        use super::timeline_settings::{BARCODES, MAIN};
-        let s = &self.settings;
-        let mut cards = div().w(px(300.)).flex().flex_col().gap_2();
-        if fullscreen {
-            cards = cards.child(self.toggle_row(
-                "thumb-fs-mode-inherit",
-                "Same as in a window",
-                None,
-                s.timeline_fullscreen_visualization.is_none(),
-                |t, _| {
-                    t.settings.timeline_fullscreen_visualization =
-                        if t.settings.timeline_fullscreen_visualization.is_none() {
-                            Some(t.settings.timeline_visualization(false))
-                        } else {
-                            None
-                        }
-                },
-                cx,
-            ));
-        }
-        let control = cards
-            .child(self.timeline_cards(&MAIN, fullscreen, cx))
-            .child(div().text_size(px(11.)).text_color(self.theme.text_dim).child("VIDEO BARCODES"))
-            .child(self.timeline_cards(&BARCODES, fullscreen, cx))
-            .into_any_element();
-        self.aligned_row(
-            "Visualization type",
-            Some("Choose the visual representation of the media above the seekbar."),
-            control,
-            true,
-        )
-    }
-
-    fn visualization_number_row(&self, fullscreen: bool, height: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.settings;
-        let current = if height { s.visualization_height(fullscreen) } else { s.visualization_opacity(fullscreen) };
-        let (min, max) = if height { (12, 96) } else { (50, 100) };
-        let id = if height {
-            "thumb-fs-height"
-        } else if fullscreen {
-            "thumb-fs-opacity"
-        } else {
-            "thumb-opacity"
-        };
-        let label = if height { "Visualization height" } else { "Visualization opacity" };
-        let desc = if height {
-            "Height of the visualization in logical pixels."
-        } else {
-            "Transparency of the visualization (100% is opaque)."
-        };
-        let mut control = div().flex().flex_col().w(px(190.)).gap_1();
-        if fullscreen {
-            let inherited =
-                if height { s.timeline_fullscreen_height.is_none() } else { s.timeline_fullscreen_opacity.is_none() };
-            control = control.child(
-                div().flex().items_center().justify_between().text_size(px(11.)).child("Same as in a window").child(
-                    self.toggle(
-                        format!("{id}-inherit"),
-                        inherited,
-                        move |t, _| {
-                            if height {
-                                t.settings.timeline_fullscreen_height =
-                                    if inherited { Some(t.settings.visualization_height(false)) } else { None };
-                            } else {
-                                t.settings.timeline_fullscreen_opacity =
-                                    if inherited { Some(t.settings.visualization_opacity(false)) } else { None };
-                            }
-                        },
-                        cx,
-                    ),
-                ),
-            );
-        }
-        control = control.child(div().text_size(px(12.)).child(if height {
-            format!("{current} px")
-        } else {
-            format!("{current}%")
-        }));
-        if s.visualization_enabled(fullscreen) {
-            control = control.child(self.slider(
-                id,
-                (current - min) as f32 / (max - min) as f32,
-                false,
-                self.theme,
-                move |t, f, _, _| {
-                    let n = min + (f * (max - min) as f32).round() as u32;
-                    match (fullscreen, height) {
-                        (true, true) => t.settings.timeline_fullscreen_height = Some(n),
-                        (true, false) => t.settings.timeline_fullscreen_opacity = Some(n),
-                        (false, false) => t.settings.timeline_opacity = n,
-                        (false, true) => {}
-                    }
-                },
-                cx,
-            ));
-        }
-        self.option_row(
-            label,
-            Some(desc),
-            control.into_any_element(),
-            false,
-            s.visualization_enabled(fullscreen),
-            false,
-        )
-    }
-
-    fn thumbnail_height_row(&self, minimum: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.settings;
-        let max = s.timeline_filmstrip_height.clamp(12, 96);
-        let min = s.timeline_filmstrip_min_height.clamp(12, max);
-        let (label, current, limit, enabled) = if minimum {
-            ("Minimum visualization height", min, max, s.visualization_enabled(false) && s.timeline_adaptive)
-        } else {
-            ("Visualization height", max, 96, s.visualization_enabled(false))
-        };
-        let mut control = div().w(px(190.)).child(div().text_size(px(12.)).child(format!("{current} px")));
-        if enabled && limit > 12 {
-            control = control.child(self.slider(
-                if minimum { "thumb-min-height" } else { "thumb-height" },
-                (current - 12) as f32 / (limit - 12) as f32,
-                false,
-                self.theme,
-                move |t, f, _, _| {
-                    let n = 12 + (f * (limit - 12) as f32).round() as u32;
-                    if minimum {
-                        t.settings.timeline_filmstrip_min_height = n;
-                    } else {
-                        t.settings.timeline_filmstrip_height = n;
-                        t.settings.timeline_filmstrip_min_height = t.settings.timeline_filmstrip_min_height.min(n);
-                    }
-                },
-                cx,
-            ));
-        }
-        let desc = if minimum {
-            "Smallest height the visualization shrinks to in narrow windows."
-        } else {
-            "Height of the visualization in logical pixels."
-        };
-        self.option_row(label, Some(desc), control.into_any_element(), false, enabled, minimum)
-    }
-
-    /// Settings rows for enlarging video: the upscaler, and the options of
-    /// the chosen one.
-    fn upscaling_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = &self.settings;
-        let available = engine::gpu_upscaling_available();
-        let gpu = available && s.shader_upscalers;
-        let options: Vec<(String, Upscaler)> =
-            Upscaler::ALL.into_iter().filter(|u| gpu || !u.needs_libplacebo()).map(|u| (u.label().into(), u)).collect();
-        let desc = if gpu {
-            "For pictures smaller than the window. All but the first four run on the GPU through libplacebo (Vulkan)"
-        } else {
-            "For pictures smaller than the window"
-        };
-        let mut rows = vec![self.option_toggle(
-            "shader-upscalers",
-            "Vulkan shader upscalers",
-            if available {
-                "Also offer upscalers that run on the GPU through libplacebo (EWA Lanczos, FSRCNNX, Anime4K…)"
-            } else {
-                "Needs FFmpeg built with libplacebo"
-            },
-            gpu,
-            available,
-            false,
-            |t, _| {
-                t.settings.shader_upscalers = !t.settings.shader_upscalers;
-                if !t.settings.shader_upscalers && t.settings.upscaler.needs_libplacebo() {
-                    t.settings.upscaler = Upscaler::Bilinear;
-                }
-            },
-            cx,
-        )];
-        rows.push(self.row(
-            "Upscaling",
-            Some(desc),
-            self.choice("upscale", options, s.upscaler, |t, v, _| t.settings.upscaler = v, cx),
-        ));
-        if !gpu || !s.upscaler.needs_libplacebo() {
-            return rows;
-        }
-        match s.upscaler {
-            Upscaler::Anime4K => {
-                let modes = Anime4KMode::ALL
-                    .into_iter()
-                    .map(|m| {
-                        let what = match m {
-                            Anime4KMode::A => "blurry, 1080p sources",
-                            Anime4KMode::B => "720p, aliasing or ringing",
-                            Anime4KMode::C => "480p and SD",
-                            Anime4KMode::AA => "stronger A",
-                            Anime4KMode::BB => "stronger B",
-                            Anime4KMode::CA => "C, then A",
-                        };
-                        (format!("{} ({what})", m.name()), m)
-                    })
-                    .collect();
-                rows.push(self.row(
-                    "Anime4K mode",
-                    Some("Try A first; pick whichever looks best for the show"),
-                    self.choice("a4kmode", modes, s.anime4k_mode, |t, v, _| t.settings.anime4k_mode = v, cx),
-                ));
-                rows.push(self.row(
-                    "Anime4K quality",
-                    Some("Fast suits laptops and integrated graphics"),
-                    self.choice(
-                        "a4kq",
-                        vec![("High".into(), Anime4KQuality::High), ("Fast".into(), Anime4KQuality::Fast)],
-                        s.anime4k_quality,
-                        |t, v, _| t.settings.anime4k_quality = v,
-                        cx,
-                    ),
-                ));
-            }
-            Upscaler::CustomShader => {
-                let file = s.custom_shader.as_ref().map(|p| p.display().to_string());
-                rows.push(
-                    self.row(
-                        "Shader file",
-                        Some(
-                            file.as_deref()
-                                .unwrap_or("An mpv-style .glsl or .hook file (FSRCNNX, NNEDI3, SSimSuperRes, ...)"),
-                        ),
-                        self.text_button(
-                            "shaderfile",
-                            "Choose…",
-                            false,
-                            |_this, _, w, cx| {
-                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some("Choose".into()),
-                                    filters: super::file_types::shaders(),
-                                });
-                                cx.spawn_in(w, async move |this, cx| {
-                                    if let Ok(Ok(Some(p))) = rx.await
-                                        && let Some(p) = p.into_iter().next()
-                                    {
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.settings.custom_shader = Some(p);
-                                            v.apply_settings(cx);
-                                        });
-                                    }
-                                })
-                                .detach();
-                            },
-                            cx,
-                        )
-                        .into_any_element(),
-                    ),
-                );
-            }
-            _ => {}
-        }
-        rows.push(self.toggle_row(
-            "krig",
-            "Better chroma (KrigBilateral)",
-            Some("Sharper colour edges, using the brightness detail"),
-            s.shader_chroma,
-            |t, _| t.settings.shader_chroma = !t.settings.shader_chroma,
-            cx,
-        ));
-        rows.push(self.toggle_row(
-            "cas",
-            "Sharpen (AMD CAS)",
-            Some("Contrast-adaptive sharpening after upscaling"),
-            s.shader_sharpen,
-            |t, _| t.settings.shader_sharpen = !t.settings.shader_sharpen,
-            cx,
-        ));
-        rows
-    }
-
     /// A dropdown button; choosing an option calls `f(index)`.
-    fn choice<T: Clone + PartialEq + 'static>(
+    pub(super) fn choice<T: Clone + PartialEq + 'static>(
         &self,
         id: &str,
         options: Vec<(String, T)>,
@@ -1012,7 +651,7 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn stepper(
+    pub(super) fn stepper(
         &self,
         id: &str,
         text: String,
@@ -1053,78 +692,7 @@ impl PlayerView {
             .into_any_element()
     }
 
-    /// Editable font family field with a menu sourced from the cached fontdb catalog.
-    /// The arrow shows all fonts when the field holds the selected family.
-    /// A partially typed family filters the menu on the next arrow click.
-    fn font_family_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme;
-        let field = self.input_box("sub_font_family");
-        let arrow = div()
-            .id("subtitle-font-family-menu")
-            .size(px(30.))
-            .flex_none()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_alt)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|d| d.bg(theme.hover))
-            .child(icon(Icon::DropDown, px(13.), theme.text_dim))
-            .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                let entered = this.inputs.get("sub_font_family").map(|input| input.read(cx).text()).unwrap_or_default();
-                // The input initially contains the selected font, not a search
-                // query. On the first click show *all* families. Once the user
-                // edits it to an incomplete name, treat that draft as a filter.
-                let query = entered.trim();
-                let filter = if query.eq_ignore_ascii_case(this.settings.sub_font_family.trim()) { "" } else { query };
-                let mut items = vec![
-                    M::action(format!("Default ({DEFAULT_SUB_FONT_FAMILY})"), |this, _, cx| {
-                        this.select_subtitle_font("", cx)
-                    })
-                    .selected(this.settings.sub_font_family.is_empty()),
-                ];
-
-                // The existing GPUI menu already has a scrolling viewport,
-                // so truncating to 80 families made the rest inaccessible.
-                let matches = super::render::subtitle_font_families()
-                    .iter()
-                    .filter(|family| filter.is_empty() || family.to_lowercase().contains(&filter.to_lowercase()));
-                for family in matches {
-                    let chosen = family.clone();
-                    let selected = this.settings.sub_font_family.eq_ignore_ascii_case(family);
-                    items.push(
-                        M::action(family.clone(), move |this, _, cx| {
-                            this.select_subtitle_font(&chosen, cx);
-                        })
-                        .selected(selected),
-                    );
-                }
-                let pos = ev.position();
-                this.open_menu(items, gpui::point(pos.x - px(210.), pos.y + px(12.)), None, cx);
-                cx.stop_propagation();
-            }));
-        div().flex().items_center().gap_1().child(field).child(arrow).into_any_element()
-    }
-
-    fn select_subtitle_font(&mut self, family: &str, cx: &mut Context<Self>) {
-        if let Some(input) = self.inputs.get("sub_font_family").cloned() {
-            // Update the visible field even when the value is unchanged.
-            input.update(cx, |input, cx| input.set_text(family.to_owned(), cx));
-        }
-        if self.settings.sub_font_family != family {
-            self.settings.sub_font_family = family.to_owned();
-            self.settings.sub_font_weight =
-                super::render::subtitle_weight_supported(family, self.settings.sub_font_weight);
-            self.apply_settings(cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    fn input_box(&self, key: &'static str) -> AnyElement {
+    pub(super) fn input_box(&self, key: &'static str) -> AnyElement {
         self.input_box_width(key, 220.)
     }
 
@@ -1145,13 +713,13 @@ impl PlayerView {
             .into_any_element()
     }
 
-    fn tabs(&self, names: &[&str], current: usize, make: fn(usize) -> Dialog, cx: &mut Context<Self>) -> AnyElement {
+    fn tabs(&self, Tabs { names, groups, current, make }: Tabs, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut col = div()
             .id("dialog-tabs")
-            .w(px(170.))
-            .flex_none()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.tabs_scroll)
             .flex()
             .flex_col()
             .gap(px(2.))
@@ -1160,6 +728,9 @@ impl PlayerView {
             .border_r_1()
             .border_color(t.border);
         for (i, n) in names.iter().enumerate() {
+            if groups.contains(&i) {
+                col = col.child(div().flex_none().h(px(1.)).mx_3().my(px(5.)).bg(t.border));
+            }
             col = col.child(
                 div()
                     .id(SharedString::from(format!("tab-{n}")))
@@ -1178,7 +749,14 @@ impl PlayerView {
                     .on_click(cx.listener(move |this, _, w, cx| this.show_dialog(make(i), w, cx))),
             );
         }
-        col.into_any_element()
+        // The list is longer than a small window is high.
+        div()
+            .relative()
+            .flex_none()
+            .w(px(170.))
+            .child(col)
+            .child(scrollbar("tabs-bar", &self.tabs_scroll, t))
+            .into_any_element()
     }
 
     // ───────────────────────── dialogs ─────────────────────────
@@ -1192,7 +770,7 @@ impl PlayerView {
             e.update(cx, |i, _| i.colors = (t.text, t.text_disabled, t.accent_soft, t.accent));
         }
         Some(match d {
-            Dialog::Settings(tab) => self.settings_dialog(tab, cx),
+            Dialog::Settings(page) => self.settings_dialog(page, cx),
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
             Dialog::MediaInfo => self.media_info_dialog(cx),
             Dialog::OpenUrl => {
@@ -1444,7 +1022,7 @@ impl PlayerView {
 
     /// The Keyboard Shortcuts category: a search box over every command,
     /// with its keys to remove, add or reset.
-    fn shortcuts_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn shortcuts_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let query = self.inputs.get("shortcut_search").map(|i| i.read(cx).text()).unwrap_or_default();
         let q = query.trim().to_lowercase();
@@ -1703,1023 +1281,6 @@ impl PlayerView {
         self.settings.save();
         self.shortcut_note = note;
         cx.notify();
-    }
-
-    fn settings_dialog(&mut self, tab: usize, cx: &mut Context<Self>) -> AnyElement {
-        if tab == SHORTCUTS_TAB {
-            let pane = self.shortcuts_pane(cx);
-            return self.tabbed_pane("Preferences", 820., 520., (SETTINGS_TABS, tab, Dialog::Settings), pane, cx);
-        }
-        let s = self.settings.clone();
-        let system: Vec<String> = engine::system_languages().iter().map(|l| engine::language_name(l)).collect();
-        let sub_langs_hint = format!(
-            "Most preferred first, then your system's ({}). Shown by themselves when the audio is in another language",
-            if system.is_empty() { "none found".to_string() } else { system.join(", ") }
-        );
-        let mut c = div().flex_1().min_w_0().px_5().pb_4().flex().flex_col();
-        match tab {
-            0 => {
-                c = c
-                    .child(self.section("Appearance"))
-                    .child(self.row(
-                        "Theme",
-                        None,
-                        self.choice(
-                            "theme",
-                            vec![
-                                ("Follow system".into(), ThemeMode::System),
-                                ("Dark".into(), ThemeMode::Dark),
-                                ("Light".into(), ThemeMode::Light),
-                            ],
-                            s.theme,
-                            |this, v, cx| {
-                                this.settings.theme = v;
-                                this.theme = super::theme::Theme::of(v, cx.window_appearance());
-                                cx.notify();
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Icons",
-                        Some("Use your desktop's icon theme, or always the bundled Papirus icons"),
-                        self.choice(
-                            "icons",
-                            vec![("Desktop theme".into(), IconTheme::System), ("Papirus".into(), IconTheme::Papirus)],
-                            s.icon_theme,
-                            |this, v, _| this.settings.icon_theme = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.toggle_row(
-                        "menubar",
-                        "Show menu bar",
-                        Some("Hidden menus stay reachable with right-click"),
-                        s.show_menubar,
-                        |t, _| t.settings.show_menubar = !t.settings.show_menubar,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "osd",
-                        "On-screen messages",
-                        Some("Volume, seek position, track changes…"),
-                        s.osd_messages,
-                        |t, _| t.settings.osd_messages = !t.settings.osd_messages,
-                        cx,
-                    ))
-                    .child(self.row(
-                        "Hide controls after",
-                        Some("In fullscreen and while the mouse is idle"),
-                        self.stepper(
-                            "autohide",
-                            format!("{:.1} s", s.controls_autohide_secs),
-                            |t, d, _| {
-                                t.settings.controls_autohide_secs =
-                                    (t.settings.controls_autohide_secs + d as f64 * 0.5).clamp(0.5, 10.0)
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.toggle_row(
-                        "remaining",
-                        "Show remaining time",
-                        None,
-                        s.show_remaining_time,
-                        |t, _| t.settings.show_remaining_time = !t.settings.show_remaining_time,
-                        cx,
-                    ))
-                    .child(self.section("Window"))
-                    .child(self.toggle_row(
-                        "fit",
-                        "Resize window to fit video",
-                        Some("Grows the window for the first video it shows, unless you have resized it; never shrinks it"),
-                        s.fit_window_to_video,
-                        |t, _| t.settings.fit_window_to_video = !t.settings.fit_window_to_video,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "startfs",
-                        "Start in fullscreen",
-                        None,
-                        s.start_fullscreen,
-                        |t, _| t.settings.start_fullscreen = !t.settings.start_fullscreen,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "fsplaylist",
-                        "Hide the playlist in fullscreen",
-                        Some("Fullscreen starts without it (it can still be opened there); the window keeps its own"),
-                        s.hide_playlist_in_fullscreen,
-                        |t, _| t.settings.hide_playlist_in_fullscreen = !t.settings.hide_playlist_in_fullscreen,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "playlist-autohide",
-                        "Automatically hide playlist",
-                        Some("Reveal an enabled playlist at the right edge without resizing the video."),
-                        s.playlist_autohide,
-                        |t, _| {
-                            t.settings.playlist_autohide = !t.settings.playlist_autohide;
-                            t.playlist_autohide_open = false;
-                        },
-                        cx,
-                    ))
-                    .child(self.section("Mouse"))
-                    .child(self.toggle_row(
-                        "clickpause",
-                        "Click video to play/pause",
-                        None,
-                        s.single_click_pause,
-                        |t, _| t.settings.single_click_pause = !t.settings.single_click_pause,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "dragvideo",
-                        "Drag video to move window",
-                        Some("Move the player window by dragging the video area"),
-                        s.drag_video_to_move_window,
-                        |t, _| {
-                            t.settings.drag_video_to_move_window = !t.settings.drag_video_to_move_window;
-                            t.window_move_origin = None;
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "dblfs",
-                        "Double-click for fullscreen",
-                        None,
-                        s.double_click_fullscreen,
-                        |t, _| t.settings.double_click_fullscreen = !t.settings.double_click_fullscreen,
-                        cx,
-                    ))
-                    .child(self.row(
-                        "Mouse wheel",
-                        None,
-                        self.choice(
-                            "wheel",
-                            vec![
-                                ("Change volume".into(), ScrollAction::Volume),
-                                ("Seek".into(), ScrollAction::Seek),
-                                ("Nothing".into(), ScrollAction::Nothing),
-                            ],
-                            s.scroll_action,
-                            |t, v, _| t.settings.scroll_action = v,
-                            cx,
-                        ),
-                    ));
-                #[cfg(target_os = "linux")]
-                if crate::integration::is_appimage() {
-                    let integrated = crate::integration::is_integrated();
-                    c = c.child(self.section("Desktop integration")).child(
-                        self.row(
-                            if integrated {
-                                "MavPlayer is in your application menu"
-                            } else {
-                                "Add MavPlayer to your application menu"
-                            },
-                            Some("Creates or removes a launcher for this AppImage"),
-                            self.text_button(
-                                "integrate",
-                                if integrated { "Remove" } else { "Integrate" },
-                                !integrated,
-                                move |this, _, _, cx| {
-                                    let r = if integrated {
-                                        crate::integration::unintegrate().map(|_| "Integration removed".to_string())
-                                    } else {
-                                        crate::integration::integrate().map(|p| format!("Added {}", p.display()))
-                                    };
-                                    match r {
-                                        Ok(m) => this.osd(m, cx),
-                                        Err(e) => this.osd(format!("Failed: {e}"), cx),
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    );
-                }
-                c = c.child(self.bar_controls_section(cx));
-            }
-            THUMBNAILS_TAB => {
-                use crate::settings::PlaylistThumbnails;
-                let video = s.timeline_thumbnails;
-                let audio = s.timeline_waveform;
-                let filmstrips_auto = video && s.filmstrip_auto_video;
-                let inline = s.playlist_thumbnails.inline();
-                let shown = s.visualization_enabled(false) || s.visualization_enabled(true);
-                let playlist_desc = match s.playlist_thumbnails {
-                    PlaylistThumbnails::None => "Show only an icon for each item.",
-                    PlaylistThumbnails::StaticInline => "Show one picture from each video next to its title.",
-                    PlaylistThumbnails::Inline => {
-                        "Show a picture next to each title. Moving the pointer across a row scrubs through its video thumbnails."
-                    }
-                    PlaylistThumbnails::InlineSide => {
-                        "Show a picture next to each title, and a larger preview beside the playlist while scrubbing across a row."
-                    }
-                    PlaylistThumbnails::Hover => {
-                        "Show a large preview beside the playlist while scrubbing across a row."
-                    }
-                };
-                let playlist_desc = if s.playlist_thumbnails.scrubbing() && !video {
-                    format!("{playlist_desc} Scrubbing needs video thumbnails, which are turned off.")
-                } else if s.playlist_thumbnails.scrubbing() {
-                    format!("{playlist_desc} Scrubbing works on videos that have video thumbnails.")
-                } else {
-                    playlist_desc.to_string()
-                };
-                let representative_desc = if !inline {
-                    "Only used when the playlist shows a picture next to each title."
-                } else if filmstrips_auto {
-                    "Already done: video thumbnails are made automatically and include this picture."
-                } else {
-                    "Make one picture for each video added to the playlist, unless one is already cached."
-                };
-                let album_art_desc = if inline {
-                    "Show a music file's cover next to its title in the playlist, in place of its waveform: the picture inside the file, or a cover.jpg or folder.jpg beside it."
-                } else {
-                    "Only used when the playlist shows a picture next to each title."
-                };
-                c = c.w_full()
-                    // What MavPlayer makes from the media…
-                    .child(self.section("Video thumbnails"))
-                    .child(self.option_toggle(
-                        "thumb-enabled", "Video thumbnails",
-                        "Frames sampled from a video, for the timeline preview, filmstrip and video barcodes, chapter pictures and playlist scrubbing.",
-                        video, true, false, |t, _| t.settings.timeline_thumbnails = !t.settings.timeline_thumbnails, cx,
-                    ))
-                    .child(self.option_toggle(
-                        "filmstrip-auto-video", "Make automatically",
-                        "Sample a video when it plays or is added to the playlist. When off, only videos you make them for from the playlist's right-click menu get them.",
-                        s.filmstrip_auto_video, video, true, |t, _| t.settings.filmstrip_auto_video = !t.settings.filmstrip_auto_video, cx,
-                    ))
-                    .child(self.option_toggle(
-                        "chapter-thumbnails", "Show in the chapter list", "A picture from each chapter next to its title, once the video has thumbnails.",
-                        s.chapter_thumbnails, video, true, |t, _| t.settings.chapter_thumbnails = !t.settings.chapter_thumbnails, cx,
-                    ))
-                    .child(self.section("Audio waveforms"))
-                    .child(self.option_toggle(
-                        "waveform-enabled", "Audio waveforms",
-                        "How loud the audio is over time, for the waveform visualizations and the waveforms in the playlist.",
-                        audio, true, false, |t, _| t.settings.timeline_waveform = !t.settings.timeline_waveform, cx,
-                    ))
-                    .child(self.option_toggle(
-                        "waveform-auto-audio", "Analyze music automatically",
-                        "Analyze files without video when they play or are added to the playlist. Their timeline shows the waveform.",
-                        s.waveform_auto_audio, audio, true, |t, _| t.settings.waveform_auto_audio = !t.settings.waveform_auto_audio, cx,
-                    ))
-                    .child(self.option_toggle(
-                        "waveform-auto-video", "Analyze videos automatically",
-                        "Analyze the soundtrack of videos when they play or are added to the playlist. A waveform visualization analyzes the video playing either way.",
-                        s.waveform_auto_video, audio, true, |t, _| t.settings.waveform_auto_video = !t.settings.waveform_auto_video, cx,
-                    ))
-                    .child(self.section("Album art"))
-                    .child(self.option_toggle(
-                        "album-art", "Album art", album_art_desc,
-                        s.album_art && inline, inline, false,
-                        |t, _| {
-                            t.settings.album_art = !t.settings.album_art;
-                            if !t.settings.album_art {
-                                let ids = t.album_art.clear();
-                                t.retire_images(ids);
-                            }
-                        },
-                        cx,
-                    ))
-                    // …and where it is shown.
-                    .child(self.section("Playlist"))
-                    .child(self.option_choice("playlist-thumbnails", "Thumbnails", &playlist_desc,
-                        PlaylistThumbnails::ALL.into_iter().map(|mode| (mode.label().into(), mode)).collect(),
-                        s.playlist_thumbnails, true, |t, v, _| t.settings.playlist_thumbnails = v, cx))
-                    .child(self.option_toggle(
-                        "playlist-thumb-auto-video", "Make pictures automatically", representative_desc,
-                        s.playlist_thumbnail_auto_video || (inline && filmstrips_auto), inline && !filmstrips_auto, true,
-                        |t, _| t.settings.playlist_thumbnail_auto_video = !t.settings.playlist_thumbnail_auto_video, cx,
-                    ))
-                    .child(self.section("Timeline"))
-                    .child(self.option_toggle(
-                        "timeline-hover-playhead", "Mark the previewed time",
-                        "While hovering over the timeline, draw a line on the visualization where the previewed frame is. In a window and in fullscreen.",
-                        s.timeline_hover_playhead, shown, false, |t, _| t.settings.timeline_hover_playhead = !t.settings.timeline_hover_playhead, cx,
-                    ))
-                    .child(self.section("Timeline in a window"))
-                    .child(self.option_toggle(
-                        "thumb-hover", "Preview on hover", "Show the nearest video thumbnail above the timeline while hovering over it.",
-                        s.timeline_hover_enabled(false), video, false,
-                        |t, _| t.settings.set_timeline_hover(false, !t.settings.timeline_hover_enabled(false)), cx,
-                    ))
-                    .child(self.timeline_visualization_row(false, cx))
-                    .child(self.visualization_number_row(false, false, cx))
-                    .child(self.thumbnail_height_row(false, cx))
-                    .child(self.option_toggle(
-                        "thumb-adaptive", "Adapt height to window width", "Make the visualization lower in narrow windows.",
-                        s.timeline_adaptive, s.visualization_enabled(false), false,
-                        |t, _| t.settings.timeline_adaptive = !t.settings.timeline_adaptive, cx,
-                    ))
-                    .child(self.thumbnail_height_row(true, cx))
-                    .child(self.section("Timeline in fullscreen"))
-                    .child(self.option_choice("thumb-fullscreen-hover", "Preview on hover", "Show the nearest video thumbnail above the timeline while hovering over it.",
-                        vec![("Same as in a window".into(), None), ("On".into(), Some(true)), ("Off".into(), Some(false))],
-                        s.timeline_fullscreen_hover, video, |t, v, _| t.settings.timeline_fullscreen_hover = v, cx))
-                    .child(self.timeline_visualization_row(true, cx))
-                    .child(self.visualization_number_row(true, false, cx))
-                    .child(self.visualization_number_row(true, true, cx));
-            }
-            1 => {
-                c = c
-                    .child(self.section("Playback"))
-                    .child(self.toggle_row(
-                        "resume",
-                        "Resume where you left off",
-                        Some("Remembers the position of files you didn't finish"),
-                        s.resume_playback,
-                        |t, _| t.settings.resume_playback = !t.settings.resume_playback,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "startpaused",
-                        "Start files paused",
-                        Some("Opened files wait for Play instead of starting right away"),
-                        s.start_paused,
-                        |t, _| t.settings.start_paused = !t.settings.start_paused,
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "autonext",
-                        "Play next item automatically",
-                        None,
-                        s.auto_play_next,
-                        |t, _| t.settings.auto_play_next = !t.settings.auto_play_next,
-                        cx,
-                    ))
-                    .child(self.row(
-                        "Opening files",
-                        None,
-                        self.choice(
-                            "openmode",
-                            vec![
-                                ("Replaces the playlist".into(), OpenMode::Replace),
-                                ("Adds to the playlist".into(), OpenMode::Append),
-                            ],
-                            s.open_mode,
-                            |t, v, _| t.settings.open_mode = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "When MavPlayer is already open",
-                        Some("Opening files from a file manager or the command line"),
-                        self.choice(
-                            "whenrunning",
-                            vec![
-                                ("Open a new window".into(), RunningMode::NewWindow),
-                                ("Add to playlist and play".into(), RunningMode::PlayNow),
-                                ("Add to playlist".into(), RunningMode::Enqueue),
-                                ("Replace playlist and play".into(), RunningMode::Replace),
-                            ],
-                            s.when_running,
-                            |t, v, _| t.settings.when_running = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.toggle_row(
-                        "tray",
-                        "Keep running in the system tray",
-                        Some("Closing the window leaves MavPlayer in the tray, so files open almost instantly. Quit from the tray icon's menu"),
-                        s.keep_in_tray,
-                        |t, cx| {
-                            t.settings.keep_in_tray = !t.settings.keep_in_tray;
-                            super::shell::set_tray(&t.settings, t.settings.keep_in_tray, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "trayplay",
-                        "Play in the background",
-                        Some("Closing the window while a file is open hides it in the system tray, and playback goes on. The tray icon's menu then has Play/Pause, Previous and Next"),
-                        s.tray_playback,
-                        |t, cx| {
-                            t.settings.tray_playback = !t.settings.tray_playback;
-                            super::shell::set_tray(&t.settings, t.settings.tray_playback, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.row(
-                        "While dragging the progress bar",
-                        None,
-                        self.choice(
-                            "seekdrag",
-                            vec![
-                                ("Keep playing".into(), SeekDragMode::KeepPlaying),
-                                ("Pause until released".into(), SeekDragMode::Pause),
-                            ],
-                            s.seek_drag,
-                            |t, v, _| t.settings.seek_drag = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.toggle_row(
-                        "exact",
-                        "Exact seeking",
-                        Some("Land on the exact frame instead of the nearest keyframe"),
-                        s.exact_seeks,
-                        |t, _| t.settings.exact_seeks = !t.settings.exact_seeks,
-                        cx,
-                    ))
-                    .child(self.section("Steps"))
-                    .child(self.row(
-                        "Short seek",
-                        Some("Left / Right"),
-                        self.stepper(
-                            "seek",
-                            format!("{} s", s.seek_step),
-                            |t, d, _| t.settings.seek_step = (t.settings.seek_step + d as f64).clamp(1.0, 60.0),
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Long seek",
-                        Some("Ctrl + Left / Right"),
-                        self.stepper(
-                            "seekl",
-                            format!("{} s", s.seek_step_large),
-                            |t, d, _| {
-                                t.settings.seek_step_large =
-                                    (t.settings.seek_step_large + d as f64 * 10.0).clamp(10.0, 600.0)
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Volume step",
-                        None,
-                        self.stepper(
-                            "vstep",
-                            format!("{} %", s.volume_step),
-                            |t, d, _| t.settings.volume_step = (t.settings.volume_step + d as f64).clamp(1.0, 20.0),
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Maximum volume",
-                        Some("Above 100 % amplifies quiet media. Click the volume to type a higher one"),
-                        self.stepper(
-                            "vmax",
-                            format!("{} %", s.max_volume),
-                            |t, d, _| {
-                                t.settings.max_volume = (t.settings.max_volume as i32 + d * 10).clamp(100, 150) as u32
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.section("Screenshots"))
-                    .child(
-                        self.row(
-                            "Save screenshots to",
-                            Some(&s.screenshot_dir().display().to_string()),
-                            self.text_button(
-                                "shotdir",
-                                "Choose…",
-                                false,
-                                |_this, _, w, cx| {
-                                    let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                        files: false,
-                                        directories: true,
-                                        multiple: false,
-                                        prompt: Some("Choose".into()),
-                                        filters: Vec::new(),
-                                    });
-                                    cx.spawn_in(w, async move |this, cx| {
-                                        if let Ok(Ok(Some(p))) = rx.await
-                                            && let Some(p) = p.into_iter().next()
-                                        {
-                                            let _ = this.update(cx, |v, cx| {
-                                                v.settings.screenshot_dir = Some(p);
-                                                v.apply_settings(cx);
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    );
-            }
-            VIDEO_TAB => {
-                c = c
-                    .child(self.section("Decoding"))
-                    .child(self.row("Hardware decoding", Some("Uses the GPU's video decoder (VA-API, NVDEC, D3D11, VideoToolbox); falls back to software automatically"), self.choice("hwdec", vec![("Automatic (above 1080p)".into(), HwDecode::Auto), ("Always".into(), HwDecode::Always), ("Off".into(), HwDecode::Off)], s.hwdec, |t, v, cx| {
-                        t.settings.hwdec = v;
-                        t.apply_settings(cx);
-                        t.reload_current(cx);
-                    }, cx)))
-                    .child(self.row("Deinterlacing", Some("Automatic only processes interlaced material (DVDs, TV)"), self.choice("deint", vec![("Automatic".into(), Deinterlace::Auto), ("Always".into(), Deinterlace::On), ("Off".into(), Deinterlace::Off)], s.deinterlace, |t, v, _| t.settings.deinterlace = v, cx)))
-                    .child(self.toggle_row("tonemap", "HDR tone mapping", Some("Converts HDR10/HLG to standard range so it doesn't look washed out"), s.tone_map_hdr, |t, _| t.settings.tone_map_hdr = !t.settings.tone_map_hdr, cx))
-                    .child(self.section("Scaling"))
-                    .child(self.row("Downscaling", Some("For pictures larger than the window"), self.choice("scale", vec![("Nearest neighbor".into(), ScaleQuality::Nearest), ("Linear".into(), ScaleQuality::Linear), ("Good (bicubic)".into(), ScaleQuality::Good), ("Best (Lanczos)".into(), ScaleQuality::Best)], s.scale_quality, |t, v, _| t.settings.scale_quality = v, cx)))
-                    .children(self.upscaling_rows(cx));
-            }
-            3 => {
-                let mut devs: Vec<(String, Option<String>)> = vec![("System default".into(), None)];
-                devs.extend(self.audio_devices.iter().map(|d| (d.clone(), Some(d.clone()))));
-                c = c
-                    .child(self.section("Output"))
-                    .child(self.row(
-                        "Audio device",
-                        None,
-                        self.choice(
-                            "adev",
-                            devs,
-                            s.audio_device.clone(),
-                            |t, v, cx| {
-                                t.settings.audio_device = v;
-                                t.apply_settings(cx);
-                                t.reload_current(cx);
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Channels",
-                        Some("Auto sends surround sound to surround devices and downmixes otherwise"),
-                        self.choice(
-                            "chan",
-                            vec![
-                                ("Auto".into(), ChannelMode::Auto),
-                                ("Stereo".into(), ChannelMode::Stereo),
-                                ("Mono".into(), ChannelMode::Mono),
-                                ("5.1".into(), ChannelMode::Surround51),
-                                ("7.1".into(), ChannelMode::Surround71),
-                            ],
-                            s.channels,
-                            |t, v, cx| {
-                                t.settings.channels = v;
-                                t.apply_settings(cx);
-                                t.reload_current(cx);
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.section("Tracks"))
-                    .child(self.row(
-                        "Preferred audio languages",
-                        Some("Comma separated, most preferred first"),
-                        self.input_box("audio_langs"),
-                    ))
-                    .child(self.section("Processing"))
-                    .child(self.toggle_row(
-                        "norm",
-                        "Normalize volume",
-                        Some("Evens out loud and quiet passages"),
-                        s.audio_fx.normalize,
-                        |t, _| {
-                            t.settings.audio_fx.normalize = !t.settings.audio_fx.normalize;
-                            t.player.set_audio_fx(t.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ));
-            }
-            5 => {
-                c = c
-                    .child(self.section("Tracks"))
-                    .child(self.row("Preferred subtitle languages", Some(&sub_langs_hint), self.input_box("sub_langs")))
-                    .child(self.toggle_row(
-                        "subdef",
-                        "Show subtitles",
-                        Some("Remembered for later videos and launches. The subtitle button and menus change it too"),
-                        s.show_subtitles,
-                        |t, _| t.set_show_subtitles(!t.settings.show_subtitles),
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "subauto",
-                        "Load matching subtitle files",
-                        Some("movie.srt, movie.en.srt, Subs/movie.srt …"),
-                        s.auto_load_subs,
-                        |t, _| t.settings.auto_load_subs = !t.settings.auto_load_subs,
-                        cx,
-                    ))
-                    .child(self.row(
-                        "Text encoding",
-                        Some("For old subtitle files that aren't UTF-8"),
-                        self.input_box("sub_charset"),
-                    ))
-                    .child(self.section("Appearance"))
-                    .child(self.row(
-                        "Style",
-                        None,
-                        self.choice(
-                            "substyle",
-                            vec![
-                                ("Outlined text".into(), SubStyle::Outline),
-                                ("Text on dark box".into(), SubStyle::Box),
-                            ],
-                            s.sub_style,
-                            |t, v, _| t.settings.sub_style = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Font family",
-                        Some("Leave empty for the default font; unknown names are not saved"),
-                        {
-                            let entered =
-                                self.inputs.get("sub_font_family").map(|i| i.read(cx).text()).unwrap_or_default();
-                            let candidate = entered.trim();
-                            let status = if candidate.is_empty() {
-                                let source = super::render::default_subtitle_font_source(cx);
-                                Some((
-                                    match source {
-                                        super::render::DefaultFontSource::System => {
-                                            format!("Default: {DEFAULT_SUB_FONT_FAMILY}")
-                                        }
-                                        super::render::DefaultFontSource::Bundled => {
-                                            format!("Default: {DEFAULT_SUB_FONT_FAMILY} (using bundled {BUNDLED_SUB_FONT_FAMILY})")
-                                        }
-                                        super::render::DefaultFontSource::Unavailable => {
-                                            format!("Default: {DEFAULT_SUB_FONT_FAMILY} (font unavailable)")
-                                        }
-                                    },
-                                    source != super::render::DefaultFontSource::System,
-                                ))
-                            } else if super::render::subtitle_available_weights(candidate).is_empty() {
-                                let replacement = if super::render::subtitle_available_weights("").is_empty() {
-                                    format!("bundled {BUNDLED_SUB_FONT_FAMILY}")
-                                } else {
-                                    DEFAULT_SUB_FONT_FAMILY.to_owned()
-                                };
-                                Some((format!("Font not available (using {replacement})"), true))
-                            } else {
-                                None
-                            };
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(self.font_family_picker(cx))
-                                .when_some(status, |d, (message, warning)| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(if warning { self.theme.danger } else { self.theme.text_dim })
-                                            .child(message),
-                                    )
-                                })
-                                .into_any_element()
-                        },
-                    ))
-                    .child(
-                        self.row(
-                            "Font weight",
-                            Some("Only the weights supported by the selected font are offered"),
-                            self.choice(
-                                "subweight",
-                                {
-                                    let weights = super::render::subtitle_available_weights(&s.sub_font_family);
-                                    // A variable font may expose hundreds of valid numeric
-                                    // weights. Offer standard steps and the current
-                                    // value so the menu remains manageable.
-                                    if weights.len() > 40 {
-                                        weights
-                                            .into_iter()
-                                            .filter(|w| w % 100 == 0 || *w == s.sub_font_weight)
-                                            .collect::<Vec<_>>()
-                                    } else {
-                                        weights
-                                    }
-                                }
-                                .into_iter()
-                                .map(|weight| {
-                                    let name = match weight {
-                                        100 => "Thin",
-                                        200 => "Extra Light",
-                                        300 => "Light",
-                                        400 => "Regular",
-                                        500 => "Medium",
-                                        600 => "Semibold",
-                                        700 => "Bold",
-                                        800 => "Extra Bold",
-                                        900 => "Black",
-                                        _ => "Weight",
-                                    };
-                                    (format!("{name} ({weight})"), weight)
-                                })
-                                .collect(),
-                                s.sub_font_weight,
-                                |this, weight, _| this.settings.sub_font_weight = weight,
-                                cx,
-                            ),
-                        ),
-                    )
-                    .child(self.row(
-                        "Size",
-                        None,
-                        self.stepper(
-                            "subsize",
-                            format!("{:.0} %", s.sub_scale * 100.0),
-                            |t, d, _| t.settings.sub_scale = (t.settings.sub_scale + d as f32 * 0.1).clamp(0.3, 3.0),
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Subtitle position",
-                        Some("Automatic uses the black bar when possible"),
-                        self.choice(
-                            "subposition",
-                            vec![
-                                ("Automatic".into(), SubPosition::Automatic),
-                                ("Video picture".into(), SubPosition::VideoPicture),
-                                ("Player window".into(), SubPosition::PlayerWindow),
-                            ],
-                            s.sub_position,
-                            |t, v, _| t.settings.sub_position = v,
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Distance from bottom",
-                        Some("Percentage of video picture height"),
-                        self.stepper(
-                            "submargin",
-                            format!("{:.0} %", s.sub_margin * 100.0),
-                            |t, d, _| t.settings.sub_margin = (t.settings.sub_margin + d as f32 * 0.01).clamp(0.0, 0.4),
-                            cx,
-                        ),
-                    ));
-            }
-            7 => {
-                c = c
-                    .child(self.section("Network"))
-                    .child(self.row(
-                        "Read-ahead cache",
-                        Some("How much of a stream to buffer"),
-                        self.stepper(
-                            "cache",
-                            format!("{:.0} s", s.network_cache_secs),
-                            |t, d, _| {
-                                t.settings.network_cache_secs =
-                                    (t.settings.network_cache_secs + d as f64 * 5.0).clamp(2.0, 300.0)
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.section("DVD"))
-                    .child(
-                        self.row(
-                            "Player region",
-                            Some("Only needed for region-locked discs"),
-                            self.choice(
-                                "region",
-                                (0..=8)
-                                    .map(|r| (if r == 0 { "Automatic".to_string() } else { format!("Region {r}") }, r))
-                                    .collect(),
-                                s.dvd_region,
-                                |t, v, _| t.settings.dvd_region = v,
-                                cx,
-                            ),
-                        ),
-                    );
-            }
-            _ => {
-                c = c
-                    .child(self.section("Performance"))
-                    .child(self.row(
-                        "Decoder threads",
-                        Some("0 = automatic"),
-                        self.stepper(
-                            "threads",
-                            if s.decoder_threads == 0 { "auto".into() } else { s.decoder_threads.to_string() },
-                            |t, d, _| {
-                                t.settings.decoder_threads = (t.settings.decoder_threads as i32 + d).clamp(0, 64) as u32
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.section("Cache"))
-                    .child(
-                        self.row(
-                            "Keep unused entries for",
-                            Some("Video thumbnails, audio waveforms, timeline pictures and album art"),
-                            self.choice(
-                                "cache-days",
-                                [
-                                    ("7 days", 7),
-                                    ("14 days", 14),
-                                    ("30 days", 30),
-                                    ("90 days", 90),
-                                    ("180 days", 180),
-                                    ("1 year", 365),
-                                    ("Forever", 0),
-                                ]
-                                .into_iter()
-                                .map(|(label, value)| (label.into(), value))
-                                .collect(),
-                                s.cache_days,
-                                |t, v, _| t.settings.cache_days = v,
-                                cx,
-                            ),
-                        ),
-                    )
-                    .child(
-                        self.row(
-                            "Maximum cache size",
-                            None,
-                            self.choice(
-                                "cache-mb",
-                                [
-                                    ("256 MB", 256),
-                                    ("512 MB", 512),
-                                    ("1 GB", 1024),
-                                    ("2 GB", 2048),
-                                    ("5 GB", 5120),
-                                    ("10 GB", 10240),
-                                    ("Unlimited", 0),
-                                ]
-                                .into_iter()
-                                .map(|(label, value)| (label.into(), value))
-                                .collect(),
-                                s.cache_mb,
-                                |t, v, _| t.settings.cache_mb = v,
-                                cx,
-                            ),
-                        ),
-                    )
-                    .child(
-                        self.row(
-                            "Current cache size",
-                            Some(&self.thumbnails.cache_label()),
-                            self.text_button(
-                                "cache-clear",
-                                "Clear cache",
-                                false,
-                                |t, _, _, cx| {
-                                    t.playlist_previews.clear();
-                                    t.album_art.cancel();
-                                    t.thumbnails.clear_cache(&t.settings);
-                                    cx.notify();
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    )
-                    .child(self.section("Data"))
-                    .child(
-                        self.row(
-                            "Configuration folder",
-                            Some(&crate::settings::config_dir().display().to_string()),
-                            self.text_button(
-                                "opencfg",
-                                "Open",
-                                false,
-                                |_, _, _, cx| {
-                                    let d = crate::settings::config_dir();
-                                    let _ = std::fs::create_dir_all(&d);
-                                    cx.open_with_system(&d);
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    )
-                    .child(
-                        self.row(
-                            "Forget resume positions",
-                            None,
-                            self.text_button(
-                                "clrresume",
-                                "Clear",
-                                false,
-                                |this, _, _, cx| {
-                                    this.resume.clear();
-                                    this.resume.save();
-                                    this.osd("Resume positions cleared", cx);
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    )
-                    .child(
-                        self.row(
-                            "Reset all preferences",
-                            None,
-                            self.text_button(
-                                "reset",
-                                "Reset",
-                                false,
-                                |this, _, w, cx| {
-                                    let recent = std::mem::take(&mut this.settings.recent);
-                                    this.settings = crate::settings::Settings { recent, ..Default::default() };
-                                    this.theme = super::theme::Theme::resolve(this.settings.theme, w);
-                                    this.apply_settings(cx);
-                                    // What these pages apply themselves when changed.
-                                    super::keymap::apply(cx, &this.settings.key_bindings);
-                                    this.player.set_audio_fx(this.settings.audio_fx.clone());
-                                    super::shell::set_tray(&this.settings, false, cx);
-                                    this.osd("Preferences reset", cx);
-                                },
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                    );
-            }
-        }
-        self.tabbed_modal("Preferences", 820., 520., (SETTINGS_TABS, tab, Dialog::Settings), c, cx)
-    }
-
-    /// Preferences → Interface → "Control bar": which controls the bottom
-    /// bar shows, and in what order.
-    fn bar_controls_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let enabled = &self.settings.bar_controls;
-        let mut col =
-            div().flex().flex_col().child(self.section("Control bar")).child(
-                div().pb_1().text_size(px(11.)).text_color(t.text_dim).child(
-                    "Play/Pause is always shown. A window too narrow for all of them hides some until it is wider.",
-                ),
-            );
-        let small_btn = |id: String, i: Icon, active: bool| {
-            div()
-                .id(SharedString::from(id))
-                .size(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .when(active, |d| d.cursor_pointer().hover(|s| s.bg(t.hover)))
-                .child(icon(i, px(14.), if active { t.text } else { t.text_disabled }))
-        };
-        for left in [true, false] {
-            col = col.child(div().pt_2().text_size(px(12.)).text_color(t.text_dim).child(if left {
-                "Left of the title"
-            } else {
-                "Right of the title"
-            }));
-            // Shown ones in their order, then the hidden ones.
-            let on: Vec<BarControl> = enabled.iter().copied().filter(|c| c.on_left() == left).collect();
-            let off = BarControl::ALL.into_iter().filter(|c| c.on_left() == left && !on.contains(c));
-            let n = on.len();
-            let items: Vec<(BarControl, bool)> = on.iter().map(|&c| (c, true)).chain(off.map(|c| (c, false))).collect();
-            for (i, (c, shown)) in items.into_iter().enumerate() {
-                let (up, down) = (shown && i > 0, shown && i + 1 < n);
-                let id = format!("{c:?}");
-                let control = div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(small_btn(format!("bar-up-{id}"), Icon::Up, up).when(up, |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_bar_control(c, -1);
-                            this.apply_settings(cx);
-                        }))
-                    }))
-                    .child(small_btn(format!("bar-down-{id}"), Icon::Down, down).when(down, |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_bar_control(c, 1);
-                            this.apply_settings(cx);
-                        }))
-                    }))
-                    .child(div().w(px(8.)))
-                    .child(self.toggle(format!("tg-bar-{id}"), shown, move |this, _| this.toggle_bar_control(c), cx))
-                    .into_any_element();
-                col = col.child(self.row(c.label(), None, control));
-            }
-        }
-        col.into_any_element()
-    }
-
-    /// Shows or hides `c` in the bottom bar. A control that comes back goes
-    /// to its usual place among the others.
-    fn toggle_bar_control(&mut self, c: BarControl) {
-        let list = &mut self.settings.bar_controls;
-        if let Some(i) = list.iter().position(|&x| x == c) {
-            list.remove(i);
-        } else {
-            let rank = |x: BarControl| BarControl::ALL.iter().position(|&a| a == x).unwrap_or(usize::MAX);
-            let at = list.iter().position(|&x| rank(x) > rank(c)).unwrap_or(list.len());
-            list.insert(at, c);
-        }
-    }
-
-    /// Moves `c` one place earlier (`-1`) or later (`1`) among the shown
-    /// controls on its side of the title.
-    fn move_bar_control(&mut self, c: BarControl, dir: i32) {
-        let list = &mut self.settings.bar_controls;
-        let Some(i) = list.iter().position(|&x| x == c) else { return };
-        let same_side = |x: &BarControl| x.on_left() == c.on_left();
-        let j = if dir < 0 {
-            list[..i].iter().rposition(same_side)
-        } else {
-            list[i + 1..].iter().position(same_side).map(|k| i + 1 + k)
-        };
-        if let Some(j) = j {
-            list.swap(i, j);
-        }
     }
 
     fn effects_dialog(&mut self, tab: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3044,7 +1605,8 @@ impl PlayerView {
                     ));
             }
         }
-        self.tabbed_modal("Effects & Filters", 760., 480., (EFFECT_TABS, tab, Dialog::Effects), c, cx)
+        let tabs = Tabs { names: EFFECT_TABS, groups: &[], current: tab, make: Dialog::Effects };
+        self.tabbed_modal("Effects & Filters", 760., 480., tabs, c, cx)
     }
 
     fn media_info_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {

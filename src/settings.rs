@@ -607,6 +607,24 @@ impl Settings {
         .clamp(50, 100)
     }
 
+    /// Whether the timeline is the same in fullscreen as in a window.
+    pub fn fullscreen_timeline_inherits(&self) -> bool {
+        self.timeline_fullscreen_visualization.is_none()
+            && self.timeline_fullscreen_hover.is_none()
+            && self.timeline_fullscreen_opacity.is_none()
+            && self.timeline_fullscreen_height.is_none()
+    }
+
+    /// Makes the fullscreen timeline the same as the window's, or gives it
+    /// settings of its own that start out as the window's.
+    pub fn set_fullscreen_timeline_inherits(&mut self, inherits: bool) {
+        let own = !inherits;
+        self.timeline_fullscreen_visualization = own.then(|| self.timeline_visualization(false));
+        self.timeline_fullscreen_hover = own.then(|| self.timeline_hover_enabled(false));
+        self.timeline_fullscreen_opacity = own.then(|| self.visualization_opacity(false));
+        self.timeline_fullscreen_height = own.then(|| self.visualization_height(false));
+    }
+
     /// The folder of the thumbnail, waveform and album art cache.
     pub fn cache_dir(&self) -> PathBuf {
         dirs::cache_dir().map(|p| p.join("mavplayer")).unwrap_or_else(config_dir).join("thumbnails")
@@ -988,6 +1006,30 @@ mod tests {
         assert_eq!(s.visualization_opacity(true), 70);
         assert!(!s.timeline_hover_enabled(true));
         assert_eq!(s.timeline_visualization(true), TimelineVisualization::BarcodeAverage);
+    }
+
+    #[test]
+    fn fullscreen_timeline_splits_from_the_window_and_rejoins_it() {
+        let mut s = Settings { timeline_opacity: 70, timeline_filmstrip_height: 40, ..Default::default() };
+        s.set_timeline_visualization(false, TimelineVisualization::Luma);
+        assert!(s.fullscreen_timeline_inherits());
+        s.set_fullscreen_timeline_inherits(false);
+        assert!(!s.fullscreen_timeline_inherits());
+        // It starts out as the window's, then goes its own way.
+        s.timeline_opacity = 90;
+        s.timeline_filmstrip_height = 20;
+        s.set_timeline_hover(false, false);
+        s.set_timeline_visualization(false, TimelineVisualization::Filmstrip);
+        assert_eq!((s.visualization_opacity(true), s.visualization_height(true)), (70, 40));
+        assert!(s.timeline_hover_enabled(true));
+        assert_eq!(s.timeline_visualization(true), TimelineVisualization::Luma);
+        s.set_fullscreen_timeline_inherits(true);
+        assert_eq!((s.visualization_opacity(true), s.visualization_height(true)), (90, 20));
+        assert!(!s.timeline_hover_enabled(true));
+        assert_eq!(s.timeline_visualization(true), TimelineVisualization::Filmstrip);
+        // One setting changed from the timeline's own menu is enough to differ.
+        s.timeline_fullscreen_opacity = Some(60);
+        assert!(!s.fullscreen_timeline_inherits());
     }
 
     #[test]

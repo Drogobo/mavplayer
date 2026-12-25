@@ -136,7 +136,7 @@ scripts/package-linux.sh appimage   # or just one: deb | rpm | appimage
 (the runtime sets `$APPIMAGE`), it offers on first launch to write
 `~/.local/share/applications/io.github.drogobo.MavPlayer.desktop` and icons that
 point at the AppImage file. The same is available from the Media menu,
-Preferences ▸ Interface, and `--integrate` / `--remove-integration`.
+Preferences ▸ General, and `--integrate` / `--remove-integration`.
 
 **Window icon on Wayland**: compositors find a window's icon through the
 `.desktop` file named after its app ID (`io.github.drogobo.MavPlayer`). Packages
@@ -382,7 +382,8 @@ files:
 | `render.rs` | `impl Render`: video canvas, subtitles, OSD, seek bar, control bar, playlist panel, titlebar for client-side decorations |
 | `menus.rs` | Contents of the menu bar menus, context menu and control-bar popups |
 | `menu.rs` | The in-window popup menu widget (`MenuItem`, submenus) |
-| `dialogs.rs` | Preferences, Effects & Filters, Media Info, Open URL/Disc, Jump to Time, About, Shortcuts, Integration |
+| `preferences.rs` | The Preferences pages (`Page`), one function each |
+| `dialogs.rs` | The modal, its building blocks (`toggle_row`, `choice`, `stepper`…) and every other dialog: Effects & Filters, Media Info, Open URL/Disc, Jump to Time, About, Shortcuts, Integration |
 | `actions.rs` | GPUI actions and the macOS native menu |
 | `keymap.rs` | Every rebindable command with its default keys (`COMMANDS`), the user's changes (`Settings::key_bindings`), applying them to GPUI, shortcut labels for menus |
 | `shell.rs` | What outlives the window: opening it, media from later launches and the OS, the tray icon, and waiting in the tray when the window closes |
@@ -475,8 +476,8 @@ before (hand-over or quit).
    working.
 2. If the engine needs it, map it in `Settings::engine_config()` and add it to
    `EngineConfig`.
-3. Add a control in `ui/dialogs.rs` → `settings_dialog` using the `toggle_row`,
-   `choice`, `stepper` or `input_box` helpers. These save and apply the change
+3. Add a control to the page it belongs to in `ui/preferences.rs` using the
+   `toggle_row`, `choice`, `stepper` or `input_box` helpers. These save and apply the change
    for you.
 
 **Add a video or audio filter**

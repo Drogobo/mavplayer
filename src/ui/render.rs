@@ -8,11 +8,13 @@ mod subtitle_fonts;
 mod subtitle_style;
 
 use super::actions::*;
+use super::dialogs::Dialog;
 use super::keymap;
 use super::menu::MenuItem as M;
 use super::menus::MENUBAR;
 use super::picture::{Chrome, picture_rect};
 use super::player::{Aspect, Drag, PlayerView, SliderFn};
+use super::preferences::Page;
 use super::theme::{Theme, overlay_theme};
 use super::widgets::{format_speed, format_time, frac_to_speed, icon, speed_to_frac, tooltip};
 use crate::engine::{MediaSource, Status, SubContent, TrackKind};
@@ -353,7 +355,7 @@ impl PlayerView {
                 r(self, d.last, window, cx);
             }
             if self.menu.as_ref().is_some_and(|m| m.timeline_settings)
-                || matches!(self.dialog, Some(super::dialogs::Dialog::Settings(super::dialogs::THUMBNAILS_TAB)))
+                || matches!(self.dialog, Some(Dialog::Settings(Page::Timeline)))
             {
                 self.settings.save();
             }
@@ -1306,7 +1308,7 @@ impl PlayerView {
         let extra = if filmstrip { height + 2.0 } else { 0.0 };
         let resizing = self.drag.is_some()
             && (self.timeline_edge_drag
-                || matches!(self.dialog, Some(super::dialogs::Dialog::Settings(super::dialogs::THUMBNAILS_TAB)))
+                || matches!(self.dialog, Some(Dialog::Settings(Page::Timeline)))
                 || self.menu.as_ref().is_some_and(|m| m.timeline_settings));
         div()
             .id("seek")
@@ -1708,7 +1710,7 @@ impl PlayerView {
                         Icon::Settings,
                         "Preferences",
                         t,
-                        |this, _, w, cx| this.show_dialog(super::dialogs::Dialog::Settings(0), w, cx),
+                        |this, _, w, cx| this.show_dialog(Dialog::Settings(Page::General), w, cx),
                         cx,
                     )
                     .into_any_element(),
