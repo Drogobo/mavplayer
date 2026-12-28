@@ -47,7 +47,7 @@
     <control>keyboard</control>
   </supports>
   <releases>
-    <release version="0.5.0" date="2026-12-27">
+    <release version="0.5.0" date="2026-12-28">
       <description>
         <p>Playlists are ordinary .m3u files, and an .m3u anywhere can be opened and edited in place. Each remembers its own repeat, shuffle and loop, says when it has unsaved changes, and is never overwritten by opening a file. Music shows its album art.</p>
         <p>Preferences are reorganized with one topic per page and each option in one place, and the control bar's buttons are reordered by dragging.</p>

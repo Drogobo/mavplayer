@@ -63,7 +63,8 @@ If FFmpeg is installed somewhere `pkg-config` can't see, set
 
 All packages are built by [`.github/workflows/build.yml`](.github/workflows/build.yml)
 when a tag such as `v0.2.0` is pushed, which also publishes a GitHub release
-with everything attached. Pull requests build too, and so does **Actions ▸
+with everything attached (the macOS packages follow when they are done, as
+GitHub's Macs can be slow to get). Pull requests build too, and so does **Actions ▸
 Build ▸ Run workflow**; pushes to `main` don't. To release: bump `version` in
 `Cargo.toml`, `packaging/arch/PKGBUILD` and the `<releases>` list in
 `packaging/linux/io.github.drogobo.MavPlayer.metainfo.xml`, commit, tag, and
