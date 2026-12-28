@@ -4,7 +4,7 @@
 # Usage (PowerShell, from the repository root):
 #   scripts\package-windows.ps1 [-FfmpegDir C:\path\to\ffmpeg-shared]
 #
-# Without -FfmpegDir (or $env:FFMPEG_DIR) a GPL shared build of FFmpeg 9.0 is
+# Without -FfmpegDir (or $env:FFMPEG_DIR) a GPL shared build of FFmpeg 9.1 is
 # downloaded from https://github.com/BtbN/FFmpeg-Builds. Needs: Rust (MSVC),
 # LLVM (for bindgen: $env:LIBCLANG_PATH) and, for the installer, Inno Setup 6.
 param([string]$FfmpegDir = $env:FFMPEG_DIR)
@@ -16,7 +16,7 @@ $dist = Join-Path (Get-Location) "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
 if (-not $FfmpegDir) {
-    $name = "ffmpeg-n9.0-latest-win64-gpl-shared-9.0"
+    $name = "ffmpeg-n9.1-latest-win64-gpl-shared-9.1"
     $FfmpegDir = Join-Path (Get-Location) "ffmpeg-build\$name"
     if (-not (Test-Path $FfmpegDir)) {
         New-Item -ItemType Directory -Force -Path "ffmpeg-build" | Out-Null

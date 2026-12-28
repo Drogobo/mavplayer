@@ -44,7 +44,7 @@ You need:
 | Fedora (RPM Fusion for FFmpeg 9) | `sudo dnf install rust cargo clang pkgconf ffmpeg-devel libdvdnav-devel pipewire-devel alsa-lib-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader-devel fontconfig-devel` |
 | Debian / Ubuntu | `sudo apt install build-essential clang pkg-config libpipewire-0.3-dev libasound2-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev libfontconfig1-dev`, then build FFmpeg 9 with `scripts/build-ffmpeg.sh` (distribution FFmpeg is usually older) |
 | macOS | `xcode-select --install`, `brew install ffmpeg libdvdnav pkg-config` |
-| Windows | Rust (MSVC), [LLVM](https://github.com/llvm/llvm-project/releases) (set `LIBCLANG_PATH`), and an FFmpeg 9 "shared" build such as BtbN's `ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip` with `FFMPEG_DIR` pointing at it; put its `bin` folder on `PATH` to run |
+| Windows | Rust (MSVC), [LLVM](https://github.com/llvm/llvm-project/releases) (set `LIBCLANG_PATH`), and an FFmpeg 9 "shared" build such as BtbN's `ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip` with `FFMPEG_DIR` pointing at it; put its `bin` folder on `PATH` to run |
 
 Then:
 
