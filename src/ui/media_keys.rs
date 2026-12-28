@@ -160,7 +160,7 @@ impl PlayerView {
             Event::Toggle => self.play_pause(window, cx),
             Event::Next => self.next_item(window, cx),
             Event::Previous => self.prev_item(window, cx),
-            Event::Stop => self.stop(window, cx),
+            Event::Stop => self.stop_by_user(window, cx),
             Event::Seek(dir) => {
                 let step = self.settings.seek_step;
                 self.seek_relative(if dir == souvlaki::SeekDirection::Forward { step } else { -step }, false, cx);
@@ -169,9 +169,9 @@ impl PlayerView {
                 let s = secs(d);
                 self.seek_relative(if dir == souvlaki::SeekDirection::Forward { s } else { -s }, true, cx);
             }
-            Event::SetPosition(MediaPosition(d)) => self.player.seek(secs(d), false, true),
+            Event::SetPosition(MediaPosition(d)) => self.player.seek_to(secs(d)),
             Event::SetVolume(v) => self.set_volume(v, cx),
-            Event::OpenUri(u) => self.open_sources(crate::playlist::sources_for_arg(&u), window, cx),
+            Event::OpenUri(u) => self.open_arg(u, window, cx),
             Event::Raise => self.show_window(window, cx),
             Event::Quit => super::shell::quit(cx),
             _ => {}

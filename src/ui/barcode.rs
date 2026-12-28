@@ -182,11 +182,7 @@ pub(super) fn build(mode: Mode, thumbnails: &[Thumbnail], duration: f64) -> Rgba
     let mut out = RgbaImage::new(WIDTH, height);
     for x in 0..WIDTH {
         let time = duration * (f64::from(x) + 0.5) / f64::from(WIDTH);
-        if let Some((index, _)) = thumbnails
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
-        {
+        if let Some(index) = crate::engine::thumbnails::nearest(thumbnails, |t| t.time, time) {
             for y in 0..height {
                 out.put_pixel(x, y, *columns[index].get_pixel(0, y));
             }

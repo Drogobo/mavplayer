@@ -17,7 +17,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::WmSizeHints,
+    properties::{WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -82,6 +82,43 @@ x11rb::atom_manager! {
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
     }
+}
+
+/// MavPlayer patch: the hints for the window's size, and for its position if it
+/// was there before (`restore`): then the window manager leaves it there. The
+/// position is that of what we draw, without the frame around it.
+fn set_size_hints(
+    xcb: &XCBConnection,
+    x_window: xproto::Window,
+    min_size: Option<Size<Pixels>>,
+    restore: bool,
+) -> anyhow::Result<()> {
+    let mut hints = WmSizeHints::new();
+    hints.min_size = min_size.map(|size| (size.width.0 as i32, size.height.0 as i32));
+    if restore {
+        hints.position = Some((WmSizeHintsSpecification::UserSpecified, 0, 0));
+        hints.win_gravity = Some(xproto::Gravity::STATIC);
+    }
+    check_reply(
+        || format!("X11 change of WM_SIZE_HINTS failed. hints: {hints:?}"),
+        hints.set_normal_hints(xcb, x_window),
+    )
+}
+
+fn move_and_resize(
+    xcb: &XCBConnection,
+    x_window: xproto::Window,
+    bounds: Bounds<DevicePixels>,
+) -> anyhow::Result<()> {
+    let to = xproto::ConfigureWindowAux::new()
+        .x(bounds.origin.x.0)
+        .y(bounds.origin.y.0)
+        .width(bounds.size.width.0 as u32)
+        .height(bounds.size.height.0 as u32);
+    check_reply(
+        || format!("X11 ConfigureWindow failed. bounds: {bounds:?}"),
+        xcb.configure_window(x_window, &to),
+    )
 }
 
 fn query_render_extent(
@@ -273,6 +310,13 @@ pub struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    // MavPlayer patch: for hiding the window and showing it as it was.
+    /// Where it is when neither maximized nor fullscreen.
+    normal_bounds: Bounds<Pixels>,
+    min_size: Option<Size<Pixels>>,
+    mapped: bool,
+    /// Whether it will be maximized and fullscreen once mapped.
+    mapped_as: (bool, bool),
 }
 
 impl X11WindowState {
@@ -490,19 +534,9 @@ impl X11WindowState {
                 ),
             )?;
 
-            if let Some(size) = params.window_min_size {
-                let mut size_hints = WmSizeHints::new();
-                let min_size = (size.width.0 as i32, size.height.0 as i32);
-                size_hints.min_size = Some(min_size);
-                check_reply(
-                    || {
-                        format!(
-                            "X11 change of WM_SIZE_HINTS failed. min_size: {:?}",
-                            min_size
-                        )
-                    },
-                    size_hints.set_normal_hints(xcb, x_window),
-                )?;
+            set_size_hints(xcb, x_window, params.window_min_size, params.restore_position)?;
+            if params.restore_position {
+                move_and_resize(xcb, x_window, bounds)?;
             }
 
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
@@ -692,6 +726,10 @@ impl X11WindowState {
                 edge_constraints: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                normal_bounds: bounds.to_pixels(scale_factor),
+                min_size: params.window_min_size,
+                mapped: false,
+                mapped_as: (false, false),
             })
         });
 
@@ -800,6 +838,37 @@ impl X11Window {
         ptr.set_wm_properties(state)?;
 
         Ok(Self(ptr))
+    }
+
+    /// MavPlayer patch: maps the window, maximized or fullscreen if it is to be.
+    fn map(&self) -> anyhow::Result<()> {
+        let mut state = self.0.state.borrow_mut();
+        let (maximized, fullscreen) = state.mapped_as;
+        let mut wanted = Vec::new();
+        if maximized {
+            wanted.extend([
+                state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            ]);
+        }
+        if fullscreen {
+            wanted.push(state.atoms._NET_WM_STATE_FULLSCREEN);
+        }
+        check_reply(
+            || "X11 ChangeProperty for _NET_WM_STATE failed.",
+            self.0.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.0.x_window,
+                state.atoms._NET_WM_STATE,
+                xproto::AtomEnum::ATOM,
+                &wanted,
+            ),
+        )?;
+        state.mapped = true;
+        state.fullscreen = fullscreen;
+        state.maximized_vertical = maximized;
+        state.maximized_horizontal = maximized;
+        check_reply(|| "X11 MapWindow failed.", self.0.xcb.map_window(self.0.x_window))
     }
 
     fn set_wm_hints<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(
@@ -1072,7 +1141,15 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
-    pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
+    pub fn set_bounds(&self, mut bounds: Bounds<i32>, on_screen: bool) -> anyhow::Result<()> {
+        if !on_screen {
+            let root = self.state.borrow().x_root_window;
+            let at = get_reply(
+                || "X11 TranslateCoordinates failed.",
+                self.xcb.translate_coordinates(self.x_window, root, 0, 0),
+            )?;
+            bounds.origin = Point::new(at.dst_x.into(), at.dst_y.into());
+        }
         let mut resize_args = None;
         let is_resize;
         {
@@ -1082,12 +1159,11 @@ impl X11WindowStatePtr {
             is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
-            } else {
-                state.bounds = bounds;
+            state.bounds = bounds;
+            if state.mapped
+                && !(state.fullscreen || state.maximized_vertical || state.maximized_horizontal)
+            {
+                state.normal_bounds = state.bounds;
             }
 
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
@@ -1159,9 +1235,13 @@ impl PlatformWindow for X11Window {
     }
 
     fn window_bounds(&self) -> WindowBounds {
+        // MavPlayer patch: upstream gave the maximized size as the one to
+        // restore, and never said fullscreen.
         let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+        if state.fullscreen {
+            WindowBounds::Fullscreen(state.normal_bounds)
+        } else if self.is_maximized() {
+            WindowBounds::Maximized(state.normal_bounds)
         } else {
             WindowBounds::Windowed(state.bounds)
         }
@@ -1369,12 +1449,11 @@ impl PlatformWindow for X11Window {
         .log_err();
     }
 
+    // MavPlayer patch: a window manager takes requests to maximize or go
+    // fullscreen only for mapped windows, and looks at the property when it
+    // maps one.
     fn map_window(&mut self) -> anyhow::Result<()> {
-        check_reply(
-            || "X11 MapWindow failed.",
-            self.0.xcb.map_window(self.0.x_window),
-        )?;
-        Ok(())
+        self.map()
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
@@ -1410,14 +1489,31 @@ impl PlatformWindow for X11Window {
         let xcb = &self.0.xcb;
         let window = self.0.x_window;
         if visible {
-            check_reply(|| "X11 MapWindow failed.", xcb.map_window(window)).log_err();
+            let (bounds, min_size) = {
+                let state = self.0.state.borrow();
+                (state.normal_bounds.to_device_pixels(state.scale_factor), state.min_size)
+            };
+            set_size_hints(xcb, window, min_size, true).log_err();
+            move_and_resize(xcb, window, bounds).log_err();
+            self.map().log_err();
         } else {
+            let mut state = self.0.state.borrow_mut();
+            state.mapped_as = (
+                state.maximized_vertical && state.maximized_horizontal,
+                state.fullscreen,
+            );
+            state.mapped = false;
             check_reply(|| "X11 UnmapWindow failed.", xcb.unmap_window(window)).log_err();
         }
         xcb_flush(xcb);
     }
 
     fn zoom(&self) {
+        if !self.0.state.borrow().mapped {
+            let mut state = self.0.state.borrow_mut();
+            state.mapped_as.0 = !state.mapped_as.0;
+            return;
+        }
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
@@ -1429,6 +1525,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn toggle_fullscreen(&self) {
+        if !self.0.state.borrow().mapped {
+            let mut state = self.0.state.borrow_mut();
+            state.mapped_as.1 = !state.mapped_as.1;
+            return;
+        }
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to fullscreen a window failed.",

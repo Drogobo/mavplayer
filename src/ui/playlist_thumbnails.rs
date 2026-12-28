@@ -1,22 +1,24 @@
 //! Bounded, cache-only playlist previews. Explicit regeneration uses a separate worker.
-use super::thumbnails::{Preview, TimelineThumbnails};
+use super::thumbnails::{Preview, TimelineThumbnails, nearest};
+use super::worker::{FileJob, JobQueue, Poll, Reader, Waker, Worker};
 use crate::engine::{
-    MediaSource, PlaybackState, Status, TrackId,
+    EngineConfig, MediaSource, PlaybackState, Status, TrackKind,
+    probe::probe,
     thumbnails::{
         GenerationProgress, Thumbnail, ThumbnailSpec,
         cache::{GenerationControl, load_cached, load_or_generate, stream_cached},
+        representative_fraction, sample_count,
     },
 };
 use crate::playlist::PlaylistItem;
-use crate::settings::{PlaylistThumbnails, Settings};
+use crate::settings::{PlaylistThumbnails, Settings, cache_dir};
 use gpui::{Bounds, ImageId, Pixels, Point};
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, TryRecvError},
     },
 };
 
@@ -25,18 +27,12 @@ pub(super) struct Key {
     pub path: PathBuf,
     pub stream: usize,
     pub count: u32,
-    directory: PathBuf,
 }
 impl Key {
-    pub(super) fn new(item: &PlaylistItem, settings: &Settings) -> Option<Self> {
+    pub(super) fn new(item: &PlaylistItem) -> Option<Self> {
         let MediaSource::File(path) = &item.source else { return None };
         let duration = item.duration.filter(|d| d.is_finite() && *d > 0.0)?;
-        Some(Self {
-            path: path.clone(),
-            stream: item.video_stream?,
-            count: crate::engine::thumbnails::sample_count(duration),
-            directory: settings.cache_dir(),
-        })
+        Some(Self { path: path.clone(), stream: item.video_stream?, count: sample_count(duration) })
     }
     pub fn selection_key(&self) -> String {
         format!("{}:{}", self.stream, self.path.to_string_lossy())
@@ -47,10 +43,10 @@ impl Key {
             .get(&self.selection_key())
             .copied()
             .filter(|t| t.is_finite() && *t >= 0.0 && *t <= duration)
-            .unwrap_or(duration * crate::engine::thumbnails::representative_fraction(&self.path))
+            .unwrap_or(duration * representative_fraction(&self.path))
     }
     fn spec(&self) -> ThumbnailSpec {
-        ThumbnailSpec { stream: self.stream, count: self.count, width: 240, height: 135 }
+        ThumbnailSpec::preview(self.stream, self.count)
     }
 }
 
@@ -61,59 +57,129 @@ pub(super) struct Hover {
     pub fraction: f32,
     pub bounds: Bounds<Pixels>,
 }
-enum JobOutput {
-    Media(Key, Vec<Thumbnail>, Option<f64>),
-    Existing(Key, f64, Thumbnail),
-    Representative(Key, f64, Thumbnail),
-    Skipped,
-}
-type JobResult = anyhow::Result<JobOutput>;
-
-struct Job {
-    kind: JobKind,
-    cancel: Arc<AtomicBool>,
-    progress: Option<Arc<GenerationProgress>>,
-    result: Receiver<JobResult>,
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+impl Hover {
+    /// The place in the file under the pointer.
+    pub fn time(&self) -> f64 {
+        self.duration * f64::from(self.fraction)
     }
 }
-#[derive(Clone)]
-enum JobKind {
-    Generate(PathBuf, Option<usize>, bool),
+/// What to make for a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Make {
+    /// Every sample of the timeline: covers the representative picture too.
+    Filmstrip,
+    /// The one picture that stands for the file.
+    Representative,
+}
+
+/// Pictures to make for a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Request {
+    pub path: PathBuf,
+    /// The video stream (`None`: the one that would play).
+    pub stream: Option<usize>,
+    pub make: Make,
+    /// Even if they are in the cache.
+    pub force: bool,
+}
+impl FileJob for Request {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+impl Request {
+    fn same_media(&self, path: &Path, stream: Option<usize>) -> bool {
+        self.path == path && (self.stream.is_none() || stream.is_none() || self.stream == stream)
+    }
+    /// Doing this does `other` as well (but for its `force`).
+    fn covers(&self, other: &Self) -> bool {
+        self.same_media(&other.path, other.stream) && (self.make == other.make || self.make == Make::Filmstrip)
+    }
+}
+
+/// The request being worked on.
+struct Active {
+    request: Request,
+    /// The cache didn't have it (or it was forced): pictures are being made.
+    generating: Arc<AtomicBool>,
+    progress: Arc<GenerationProgress>,
+    worker: Worker<anyhow::Result<Made>>,
+}
+
+/// What came of a request.
+enum Made {
+    Filmstrip {
+        key: Key,
+        duration: f64,
+        images: Vec<Thumbnail>,
+    },
+    Representative {
+        key: Key,
+        time: f64,
+        image: Thumbnail,
+    },
+    /// There was one in the cache already.
+    Cached {
+        key: Key,
+        time: f64,
+        image: Thumbnail,
+    },
+    /// The file has no video.
+    Nothing,
+}
+
+/// Makes the pictures `request` asks for. For a worker thread.
+fn make_pictures(
+    request: &Request,
+    cfg: &EngineConfig,
+    stop: &AtomicBool,
+    generating: &AtomicBool,
+    progress: &GenerationProgress,
+) -> anyhow::Result<Made> {
+    let Request { path, stream, make, force } = request;
+    anyhow::ensure!(!stop.load(Ordering::Relaxed), "thumbnail generation cancelled");
+    let probe = probe(&MediaSource::File(path.clone()), cfg).ok_or_else(|| anyhow::anyhow!("could not probe media"))?;
+    let Some(stream) = stream.or(probe.video_stream) else {
+        anyhow::ensure!(!force, "no video stream");
+        return Ok(Made::Nothing);
+    };
+    let duration = probe.duration;
+    let key = Key { path: path.clone(), stream, count: sample_count(duration) };
+    let time = duration * representative_fraction(path);
+    let (filmstrip, single) = (key.spec(), key.spec().single());
+    if !force {
+        let found = load_cached(path, filmstrip, cache_dir(), Some(time)).or_else(|err| match make {
+            Make::Representative => load_cached(path, single, cache_dir(), Some(time)),
+            Make::Filmstrip => Err(err),
+        });
+        if let Some(image) = found.ok().and_then(|mut images| images.pop()) {
+            return Ok(Made::Cached { key, time, image: image.into_bgra() });
+        }
+    }
+    let control = GenerationControl { stop, generating, progress };
+    match make {
+        Make::Representative => {
+            let mut images = load_or_generate(path, cfg, single, cache_dir(), *force, control)?;
+            let image = images.pop().ok_or_else(|| anyhow::anyhow!("no representative thumbnail"))?;
+            Ok(Made::Representative { key, time, image: image.into_bgra() })
+        }
+        Make::Filmstrip => {
+            progress.set_total(key.count);
+            let images = load_or_generate(path, cfg, filmstrip, cache_dir(), true, control)?;
+            Ok(Made::Filmstrip { key, duration, images: images.into_iter().map(Thumbnail::into_bgra).collect() })
+        }
+    }
 }
 
 struct HoverJob {
     key: Key,
-    cancel: Arc<AtomicBool>,
+    /// The time under the pointer (as bits): that picture is read first.
     desired: Arc<AtomicU64>,
-    result: Receiver<anyhow::Result<Option<Thumbnail>>>,
+    worker: Worker<HoverResult>,
 }
-impl Drop for HoverJob {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-struct InlineJob {
-    requests: Vec<(Key, f64)>,
-    cancel: Arc<AtomicBool>,
-    result: Receiver<(Key, f64, Option<Thumbnail>)>,
-}
-impl Drop for InlineJob {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-fn to_bgra(mut thumb: Thumbnail) -> Thumbnail {
-    let pixels: &mut [u8] = thumb.image.as_mut();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    thumb
+enum HoverResult {
+    Picture(Thumbnail),
+    Finished(anyhow::Result<()>),
 }
 
 struct ActiveGeneration {
@@ -149,15 +215,16 @@ pub(super) struct PlaylistPreviews {
     recent: VecDeque<(Key, Vec<Preview>)>,
     partial: Vec<Preview>,
     hover_worker: Option<HoverJob>,
-    hover_wake: Option<futures::channel::mpsc::UnboundedSender<()>>,
-    pending: VecDeque<(Key, f64)>,
-    manual: VecDeque<(PathBuf, Option<usize>, bool)>,
-    batch_total: usize,
-    missing_only: Vec<(PathBuf, Option<usize>, bool)>,
+    waker: Waker,
+    /// Representative pictures rows wait for, most wanted first.
+    pending: Vec<(Key, f64)>,
+    reader: Reader<(Key, f64), Option<Thumbnail>>,
+    /// Pictures to make, asked for or automatically.
+    queue: JobQueue<Request>,
+    active: Option<Active>,
+    /// How many of the batch in `queue` were started (for the progress shown).
+    started: usize,
     activity: Arc<QueueActivity>,
-    worker: Option<Job>,
-    inline_worker: Option<InlineJob>,
-    directory: Option<PathBuf>,
     mode: Option<PlaylistThumbnails>,
     retired: Vec<ImageId>,
     maintenance_pending: bool,
@@ -165,14 +232,26 @@ pub(super) struct PlaylistPreviews {
     message: Option<String>,
 }
 impl PlaylistPreviews {
-    pub fn with_wake(wake: futures::channel::mpsc::UnboundedSender<()>) -> Self {
-        Self { hover_wake: Some(wake), ..Default::default() }
+    pub fn new(waker: Waker) -> Self {
+        Self { waker: waker.clone(), reader: Reader::new(waker), ..Default::default() }
     }
-    pub fn mode(settings: &Settings) -> PlaylistThumbnails {
-        settings.playlist_thumbnails
+    /// The pointer left item `id`. Returns whether it was scrubbing there.
+    pub fn end_hover(&mut self, id: u64) -> bool {
+        self.hover.take_if(|h| h.id == id).is_some()
     }
-    pub fn retain_visible(&mut self, visible: &[Key]) {
-        self.pending.retain(|(key, _)| visible.contains(key));
+    /// The rows on screen, then those near it: pictures for others needn't be
+    /// read any more.
+    pub fn set_rows(&mut self, rows: &[Key]) {
+        let mut order: Vec<_> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .filter_map(|wanted| Some((rows.iter().position(|key| *key == wanted.0)?, wanted)))
+            .collect();
+        order.sort_by_key(|(position, _)| *position);
+        self.pending = order.into_iter().map(|(_, wanted)| wanted).collect();
+    }
+    /// Whether rows wait for a picture.
+    pub fn is_waiting(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub fn inline_pair(&mut self, key: &Key, target: f64, default: f64) -> Option<Preview> {
@@ -198,12 +277,8 @@ impl PlaylistPreviews {
             self.remember(key.clone(), target, Some(p.clone()));
             return Some(p);
         }
-        if !known_missing
-            && self.pending.len() < 192
-            && !self.pending.iter().any(|(k, t)| k == key && *t == target)
-            && !self.inline_worker.as_ref().is_some_and(|w| w.requests.iter().any(|(k, t)| k == key && *t == target))
-        {
-            self.pending.push_back((key.clone(), target));
+        if !known_missing && !self.pending.iter().any(|(k, t)| k == key && *t == target) {
+            self.pending.push((key.clone(), target));
         }
         None
     }
@@ -246,7 +321,7 @@ impl PlaylistPreviews {
     pub fn scrub(&self, key: &Key, time: f64) -> Option<&Preview> {
         self.full_scrub(key, time).or_else(|| {
             if self.hover_worker.as_ref().is_some_and(|job| &job.key == key) {
-                self.partial.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+                nearest(&self.partial, time)
             } else {
                 None
             }
@@ -254,78 +329,55 @@ impl PlaylistPreviews {
     }
     fn full_scrub(&self, key: &Key, time: f64) -> Option<&Preview> {
         let (_, images) = self.full.iter().chain(self.recent.iter()).find(|(k, _)| k == key)?;
-        images.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        nearest(images, time)
     }
-    pub fn regenerate(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, false, false);
-    }
-    pub fn generate_missing(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, false, true);
-    }
-    pub fn generate_representative(&mut self, path: PathBuf, stream: Option<usize>) {
-        self.enqueue(path, stream, true, true);
-    }
-    fn enqueue(&mut self, path: PathBuf, stream: Option<usize>, single: bool, missing: bool) {
-        let request = (path, stream, single);
-        let same = |p: &PathBuf, s: Option<usize>, one: bool| {
-            p == &request.0 && (s.is_none() || stream.is_none() || s == stream) && (one == single || single)
-        };
-        if !missing {
-            self.missing_only.retain(|r| r != &request);
-        }
-        if self.worker.as_ref().is_some_and(|w| {
-            !w.cancel.load(Ordering::Relaxed) && matches!(&w.kind, JobKind::Generate(p, s, one) if same(p, *s, *one))
-        }) || self.manual.iter().any(|(p, s, one)| same(p, *s, *one))
-        {
+    pub fn enqueue(&mut self, request: Request) {
+        if let Some(queued) = self.queue.find(&request.path, |queued| queued.covers(&request)) {
+            queued.force |= request.force;
             return;
         }
-        if !single {
-            let before = self.manual.len();
-            self.manual
-                .retain(|(p, s, one)| !(*one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream)));
-            self.missing_only
-                .retain(|(p, s, one)| !(*one && p == &request.0 && (s.is_none() || stream.is_none() || *s == stream)));
-            self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
+        if let Some(active) = self.active.as_ref().filter(|a| !a.worker.stopped() && a.request.covers(&request)) {
+            // A forced one waits for it, unless it is making new pictures anyway.
+            if !request.force || active.request.force || active.generating.load(Ordering::Relaxed) {
+                return;
+            }
         }
-        if self.manual.is_empty() && !self.worker.as_ref().is_some_and(|w| w.progress.is_some()) {
-            self.batch_total = 0;
+        // The ones it covers have nothing left to do.
+        while let Some(i) = self.queue.position(&request.path, |queued| request.covers(queued)) {
+            self.queue.remove(i);
         }
-        if missing {
-            self.missing_only.push(request.clone());
+        if self.queue.is_empty() && self.active.is_none() {
+            self.started = 0;
         }
-        self.manual.push_back(request);
-        self.batch_total += 1;
+        self.queue.push(request);
         self.refresh_activity();
     }
     pub fn has_generation(&self) -> bool {
-        self.worker.is_some() || !self.manual.is_empty()
+        self.active.is_some() || !self.queue.is_empty()
     }
-    pub fn retain_generation(&mut self, keep: impl Fn(&std::path::Path) -> bool) -> bool {
-        let before = self.manual.len();
-        self.manual.retain(|(path, _, _)| keep(path));
-        self.missing_only.retain(|(path, _, _)| keep(path));
-        self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
-        let cancelled = self.worker.as_ref().is_some_and(|w| {
-            let JobKind::Generate(path, _, _) = &w.kind;
-            !keep(path) && !w.cancel.swap(true, Ordering::Relaxed)
-        });
-        if cancelled || before != self.manual.len() {
+    /// Drops the work for files that don't pass `keep`. Returns whether there was any.
+    pub fn retain_generation(&mut self, keep: impl Fn(&Path) -> bool) -> bool {
+        self.retain_requests(|request| keep(&request.path))
+    }
+    fn retain_requests(&mut self, keep: impl Fn(&Request) -> bool) -> bool {
+        let cancelled = self.active.as_ref().is_some_and(|a| !keep(&a.request) && a.worker.stop());
+        let changed = self.queue.retain(keep) || cancelled;
+        if changed {
             self.refresh_activity();
         }
-        cancelled || before != self.manual.len()
+        changed
     }
-    pub fn invalidate(&mut self, path: &std::path::Path) {
-        self.pending.retain(|(k, _)| k.path.as_path() != path);
-        if self.inline_worker.as_ref().is_some_and(|w| w.requests.iter().any(|(k, _)| k.path.as_path() == path)) {
-            self.inline_worker = None;
-        }
-        if self.hover_worker.as_ref().is_some_and(|w| w.key.path.as_path() == path) {
+    pub fn invalidate(&mut self, path: &Path) {
+        self.pending.retain(|(k, _)| k.path != path);
+        // (It may be reading the old one. The others are asked for again.)
+        self.reader.cancel();
+        if self.hover_worker.as_ref().is_some_and(|w| w.key.path == path) {
             self.cancel_hover();
         }
         let mut kept = VecDeque::new();
         let mut removed = Vec::new();
         for (k, target, p) in self.entries.drain(..) {
-            if k.path.as_path() == path {
+            if k.path == path {
                 if let Some(p) = p {
                     removed.push(p.image.id);
                 }
@@ -334,11 +386,11 @@ impl PlaylistPreviews {
             }
         }
         self.entries = kept;
-        if self.full.as_ref().is_some_and(|(k, _)| k.path.as_path() == path) {
+        if self.full.as_ref().is_some_and(|(k, _)| k.path == path) {
             self.drop_full();
         }
         self.recent.retain(|(k, images)| {
-            if k.path.as_path() == path {
+            if k.path == path {
                 removed.extend(images.iter().map(|p| p.image.id));
                 false
             } else {
@@ -397,86 +449,41 @@ impl PlaylistPreviews {
         }
     }
     fn refresh_activity(&self) {
-        let active = self.worker.as_ref().filter(|w| !w.cancel.load(Ordering::Relaxed)).and_then(|worker| {
-            let JobKind::Generate(path, _, _) = &worker.kind;
-            Some(ActiveGeneration {
-                progress: worker.progress.clone()?,
-                filename: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                index: self.batch_total.saturating_sub(self.manual.len()),
-                total: self.batch_total,
-            })
+        let active = self.active.as_ref().filter(|a| !a.worker.stopped()).map(|a| ActiveGeneration {
+            progress: a.progress.clone(),
+            filename: a.request.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            index: self.started,
+            total: self.started + self.queue.len(),
         });
         *self.activity.0.lock() = active;
     }
     pub fn progress(&self) -> Option<Arc<QueueActivity>> {
         self.activity.0.lock().is_some().then(|| self.activity.clone())
     }
-    pub fn generating_for(&self, path: &std::path::Path, stream: Option<usize>) -> bool {
-        self.worker.as_ref().is_some_and(|w| matches!(&w.kind, JobKind::Generate(p, s, _) if p.as_path() == path && (s.is_none() || stream.is_none() || *s == stream)))
+    pub fn generating_for(&self, path: &Path, stream: Option<usize>) -> bool {
+        self.active.as_ref().is_some_and(|a| a.request.same_media(path, stream))
     }
-    /// Read the visible representatives as a batch, separately from the
-    /// potentially slow FFmpeg generation and full scrub-preview jobs.
-    fn update_inline(&mut self, visible: bool) -> bool {
+    /// Takes in the representative pictures read, and has the ones rows wait
+    /// for read. Returns whether a row's picture changed.
+    pub fn update_rows(&mut self, visible: bool) -> bool {
         if !visible {
-            self.inline_worker = None;
+            self.reader.cancel();
             self.pending.clear();
             return false;
         }
         let mut changed = false;
-        if let Some(mut job) = self.inline_worker.take() {
-            let mut finished = false;
-            loop {
-                match job.result.try_recv() {
-                    Ok((key, target, image)) => {
-                        job.requests.retain(|(k, t)| k != &key || *t != target);
-                        self.remember(key, target, image.map(Preview::from_bgra));
-                        changed = true;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        finished = true;
-                        break;
-                    }
-                }
-            }
-            if !finished {
-                self.inline_worker = Some(job);
-            }
+        for ((key, target), image) in self.reader.take() {
+            self.pending.retain(|(k, t)| k != &key || *t != target);
+            changed |= image.is_some();
+            self.remember(key, target, image.map(Preview::from_bgra));
         }
-        if self.inline_worker.is_none() && !self.pending.is_empty() {
-            let requests: Vec<_> = self.pending.drain(..).collect();
-            let batch = requests.clone();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stop = cancel.clone();
-            let (tx, result) = std::sync::mpsc::channel();
-            match std::thread::Builder::new().name("playlist-representatives".into()).spawn(move || {
-                for (key, target) in batch {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let image = load_cached(&key.path, key.spec(), &key.directory, Some(target))
-                        .or_else(|_| {
-                            load_cached(
-                                &key.path,
-                                ThumbnailSpec { count: 1, ..key.spec() },
-                                &key.directory,
-                                Some(target),
-                            )
-                        })
-                        .ok()
-                        .and_then(|mut images| images.pop())
-                        .map(to_bgra);
-                    if tx.send((key, target, image)).is_err() {
-                        break;
-                    }
-                }
-            }) {
-                Ok(_) => self.inline_worker = Some(InlineJob { requests, cancel, result }),
-                Err(err) => {
-                    log::debug!("could not start representative lookup: {err}");
-                }
+        self.reader.want("playlist-representatives", self.pending.clone(), || {
+            |(key, target): &(Key, f64), _: &AtomicBool| {
+                let load = |spec| load_cached(&key.path, spec, cache_dir(), Some(*target));
+                let found = load(key.spec()).or_else(|_| load(key.spec().single()));
+                found.ok().and_then(|mut images| images.pop()).map(Thumbnail::into_bgra)
             }
-        }
+        });
         changed
     }
 
@@ -495,12 +502,11 @@ impl PlaylistPreviews {
             .as_ref()
             .filter(|h| {
                 visible
-                    && Self::mode(settings).scrubbing()
-                    && h.key.directory == settings.cache_dir()
-                    && timeline.for_playlist(&h.key.path, h.key.stream, h.key.count, 0.0).is_none()
+                    && settings.playlist_thumbnails.scrubbing()
+                    && timeline.for_playlist(&h.key, 0.0).is_none()
                     && !timeline.busy_for(&h.key.path, Some(h.key.stream))
             })
-            .map(|h| (h.key.clone(), h.duration * f64::from(h.fraction)));
+            .map(|h| (h.key.clone(), h.time()));
         let Some((key, time)) = wanted else {
             self.cancel_hover();
             return false;
@@ -513,26 +519,22 @@ impl PlaylistPreviews {
             job.desired.store(time.to_bits(), Ordering::Relaxed);
             let mut finished = None;
             loop {
-                match job.result.try_recv() {
-                    Ok(Ok(Some(thumb))) => {
+                match job.worker.poll() {
+                    Poll::Result(HoverResult::Picture(thumb)) => {
                         self.partial.push(Preview::from_bgra(thumb));
                         changed = true;
+                        continue;
                     }
-                    Ok(Ok(None)) => {
-                        finished = Some(true);
-                        break;
+                    Poll::Result(HoverResult::Finished(result)) => {
+                        if let Err(err) = &result {
+                            log::debug!("playlist hover cache: {err}");
+                        }
+                        finished = Some(result.is_ok());
                     }
-                    Ok(Err(err)) => {
-                        log::debug!("playlist hover cache: {err}");
-                        finished = Some(false);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        finished = Some(false);
-                        break;
-                    }
+                    Poll::Ended => finished = Some(false),
+                    Poll::Working => {}
                 }
+                break;
             }
             if let Some(success) = finished {
                 if success {
@@ -556,34 +558,25 @@ impl PlaylistPreviews {
             changed = true;
         }
         if self.hover_worker.is_none() && self.full.as_ref().is_none_or(|(k, _)| k != &key) {
-            let cancel = Arc::new(AtomicBool::new(false));
             let desired = Arc::new(AtomicU64::new(time.to_bits()));
-            let (stop, target, work, wake) = (cancel.clone(), desired.clone(), key.clone(), self.hover_wake.clone());
-            let (tx, result) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("playlist-hover".into())
-                .spawn(move || {
-                    let mut count = 0;
-                    let outcome = stream_cached(&work.path, work.spec(), &work.directory, &target, &stop, |thumb| {
-                        if stop.load(Ordering::Relaxed) || tx.send(Ok(Some(to_bgra(thumb)))).is_err() {
-                            return false;
-                        }
-                        count += 1;
-                        if (count == 1 || count % 8 == 0)
-                            && let Some(wake) = &wake
-                        {
-                            let _ = wake.unbounded_send(());
-                        }
-                        true
-                    });
-                    let _ = tx.send(outcome.map(|_| None));
-                    if let Some(wake) = &wake {
-                        let _ = wake.unbounded_send(());
+            let (target, work, waker) = (desired.clone(), key.clone(), self.waker.clone());
+            let worker = Worker::spawn("playlist-hover", move |out| {
+                let mut count = 0;
+                let result = stream_cached(&work.path, work.spec(), cache_dir(), &target, out.stop(), |thumb| {
+                    if out.stopped() || !out.send(HoverResult::Picture(thumb.into_bgra())) {
+                        return false;
                     }
-                })
-                .is_ok()
-            {
-                self.hover_worker = Some(HoverJob { key, cancel, desired, result });
+                    count += 1;
+                    if count == 1 || count % 8 == 0 {
+                        waker.wake();
+                    }
+                    true
+                });
+                out.send(HoverResult::Finished(result));
+                waker.wake();
+            });
+            if let Ok(worker) = worker {
+                self.hover_worker = Some(HoverJob { key, desired, worker });
             }
         }
         changed
@@ -596,216 +589,111 @@ impl PlaylistPreviews {
         timeline: &TimelineThumbnails,
         current: &PlaybackState,
     ) -> (bool, Vec<ImageId>) {
-        let mode = Self::mode(settings);
-        let directory = settings.cache_dir();
-        let mut changed = false;
-        if self.directory.as_ref() != Some(&directory) || self.mode != Some(mode) {
-            let directory_changed = self.directory.as_ref().is_some_and(|d| d != &directory);
-            self.directory = Some(directory.clone());
-            self.mode = Some(mode);
-            if directory_changed {
-                self.clear();
-            } else if !mode.scrubbing() {
-                self.hover = None;
-                self.pending.clear();
-                self.cancel_hover();
-            }
-            changed = true;
-        }
-        if !visible {
-            self.hover = None;
-            self.pending.clear();
-            self.cancel_hover();
-        }
-        if !settings.timeline_thumbnails {
-            let before = self.manual.len();
-            self.manual.retain(|(_, _, single)| *single);
-            self.missing_only.retain(|(_, _, single)| *single);
-            self.batch_total = self.batch_total.saturating_sub(before - self.manual.len());
-            if let Some(worker) = &self.worker
-                && matches!(&worker.kind, JobKind::Generate(_, _, false))
-            {
-                worker.cancel.store(true, Ordering::Relaxed);
-            }
-            if before != self.manual.len() {
-                self.refresh_activity();
-                changed = true;
-            }
-        }
-        changed |= self.update_inline(visible && mode.inline());
+        let mode = settings.playlist_thumbnails;
+        let mut changed = self.apply_settings(settings, visible);
         changed |= self.update_hover(settings, visible, timeline);
-        if let Some(worker) = &self.worker {
-            let result = match worker.result.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return (changed, std::mem::take(&mut self.retired)),
-                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("playlist thumbnail worker disconnected")),
-            };
-            let kind = worker.kind.clone();
-            let cancelled = worker.cancel.load(Ordering::Relaxed);
-            self.worker = None;
-            if cancelled {
-                self.maintenance_pending = true;
-                self.batch_total = self.batch_total.saturating_sub(1);
-                self.refresh_activity();
-                return (true, std::mem::take(&mut self.retired));
-            }
-            match kind {
-                JobKind::Generate(path, _, _) => {
-                    match result {
-                        Ok(JobOutput::Media(key, images, Some(duration))) => {
-                            self.invalidate(&path);
-                            self.completed = Some((key.clone(), duration));
-                            if mode != PlaylistThumbnails::None && self.hover.as_ref().is_none_or(|h| h.key == key) {
-                                self.replace_full(key, images.into_iter().map(Preview::from_bgra).collect());
-                            }
-                        }
-                        Ok(JobOutput::Representative(key, target, image)) => {
-                            self.invalidate(&path);
-                            self.remember(key, target, Some(Preview::from_bgra(image)));
-                        }
-                        Ok(JobOutput::Existing(key, target, image)) => {
-                            // A cache may have been created by another instance since
-                            // the last lookup. Discard only negative entries for it.
-                            self.entries.retain(|(k, _, p)| k != &key || p.is_some());
-                            if self.full.as_ref().is_some_and(|(k, images)| k == &key && images.is_empty()) {
-                                self.drop_full();
-                            }
-                            self.remember(key, target, Some(Preview::from_bgra(image)));
-                        }
-                        Err(err) => {
-                            log::debug!("playlist thumbnail generation: {err}");
-                            self.message = Some(format!("Thumbnail generation failed: {err}"));
-                        }
-                        _ => {}
-                    }
-                    self.maintenance_pending = true;
-                }
-            }
-            changed = true;
-        }
+        changed |= self.finish_request(mode);
         // Let playback finish opening the file before starting more I/O.
-        if current.status == Status::Loading {
-            self.refresh_activity();
-            return (changed, std::mem::take(&mut self.retired));
-        }
-        // Explicit and automatic generation requests share this queue. Hover has its own worker.
-        let preferred = if let (Some(MediaSource::File(path)), Some(TrackId::Stream(stream))) =
-            (&current.source, current.selected.video)
-        {
-            self.manual
-                .iter()
-                .position(|(p, s, _)| p == path && *s == Some(stream))
-                .or_else(|| self.manual.iter().position(|(p, s, _)| p == path && s.is_none()))
-        } else {
-            None
-        };
-        let index = preferred.unwrap_or(0);
-        let kind = if let Some((path, stream, _)) = self.manual.get(index) {
-            // The timeline worker may already be preparing this media. Other
-            // queued jobs can proceed while that independent worker finishes.
-            let index = if timeline.busy_for(path, *stream) {
-                self.manual.iter().position(|(p, s, _)| !timeline.busy_for(p, *s))
-            } else {
-                Some(index)
-            };
-            index
-                .and_then(|i| self.manual.remove(i))
-                .map(|(path, stream, single)| JobKind::Generate(path, stream, single))
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            let work = kind.clone();
-            let JobKind::Generate(path, stream, single) = &kind;
-            let missing_only = self
-                .missing_only
-                .iter()
-                .position(|(p, st, one)| p == path && st == stream && one == single)
-                .map(|i| self.missing_only.remove(i))
-                .is_some();
-            let cfg = settings.engine_config();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stop = cancel.clone();
-            let progress = Some(Arc::new(GenerationProgress::new(1)));
-            let report = progress.clone();
-            let (tx, result) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("playlist-thumbnails".into()).spawn(move || {
-                super::background_priority::lower();
-                let result = (|| -> JobResult {
-                    anyhow::ensure!(!stop.load(Ordering::Relaxed), "thumbnail generation cancelled");
-                    match work {
-                        JobKind::Generate(path, selected_stream, single) => {
-                            let probe = crate::engine::probe::probe(&MediaSource::File(path.clone()), &cfg)
-                                .ok_or_else(|| anyhow::anyhow!("could not probe media"))?;
-                            let Some(stream) = selected_stream.or(probe.video_stream) else {
-                                if missing_only {
-                                    return Ok(JobOutput::Skipped);
-                                }
-                                return Err(anyhow::anyhow!("no video stream"));
-                            };
-                            let key = Key {
-                                path,
-                                stream,
-                                count: crate::engine::thumbnails::sample_count(probe.duration),
-                                directory,
-                            };
-                            let target = probe.duration * crate::engine::thumbnails::representative_fraction(&key.path);
-                            if missing_only
-                                && let Ok(mut images) = load_cached(&key.path, key.spec(), &key.directory, Some(target))
-                                && let Some(image) = images.pop()
-                            {
-                                return Ok(JobOutput::Existing(key, target, to_bgra(image)));
-                            }
-                            let progress = report.as_ref().expect("manual generation progress");
-                            if single {
-                                let spec = ThumbnailSpec { count: 1, ..key.spec() };
-                                if missing_only
-                                    && let Ok(mut images) = load_cached(&key.path, spec, &key.directory, Some(target))
-                                    && let Some(image) = images.pop()
-                                {
-                                    return Ok(JobOutput::Existing(key, target, to_bgra(image)));
-                                }
-                                let mut images = load_or_generate(
-                                    &key.path,
-                                    &cfg,
-                                    spec,
-                                    &key.directory,
-                                    !missing_only,
-                                    GenerationControl { stop: &stop, generating: &AtomicBool::new(false), progress },
-                                )?;
-                                let image =
-                                    images.pop().ok_or_else(|| anyhow::anyhow!("no representative thumbnail"))?;
-                                return Ok(JobOutput::Representative(key, target, to_bgra(image)));
-                            }
-                            progress.set_total(key.count);
-                            let images = load_or_generate(
-                                &key.path,
-                                &cfg,
-                                key.spec(),
-                                &key.directory,
-                                true,
-                                GenerationControl { stop: &stop, generating: &AtomicBool::new(false), progress },
-                            )?;
-                            Ok(JobOutput::Media(key, images.into_iter().map(to_bgra).collect(), Some(probe.duration)))
-                        }
-                    }
-                })();
-                let _ = tx.send(result);
-            });
-            match spawned {
-                Ok(_) => {
-                    self.worker = Some(Job { kind, cancel, progress, result });
-                    changed = true;
-                }
-                Err(err) => {
-                    self.message = Some(format!("Could not start thumbnail generation: {err}"));
-                    changed = true;
-                }
-            }
+        if self.active.is_none() && current.status != Status::Loading {
+            changed |= self.start_request(settings, timeline, current);
         }
         self.refresh_activity();
         (changed, std::mem::take(&mut self.retired))
     }
+
+    /// Drops what the settings and the playlist's visibility leave no use for.
+    fn apply_settings(&mut self, settings: &Settings, visible: bool) -> bool {
+        let mode = settings.playlist_thumbnails;
+        let mut changed = self.mode.replace(mode) != Some(mode);
+        if !visible || !mode.scrubbing() {
+            self.hover = None;
+            self.cancel_hover();
+        }
+        if !visible {
+            self.pending.clear();
+        }
+        if !settings.timeline_thumbnails {
+            changed |= self.retain_requests(|request| request.make != Make::Filmstrip);
+        }
+        changed
+    }
+
+    /// Takes in what the worker made, if it is done.
+    fn finish_request(&mut self, mode: PlaylistThumbnails) -> bool {
+        let Some(active) = &self.active else { return false };
+        let result = match active.worker.poll() {
+            Poll::Working => return false,
+            Poll::Result(result) => result,
+            Poll::Ended => Err(anyhow::anyhow!("playlist thumbnail worker disconnected")),
+        };
+        let stopped = active.worker.stopped();
+        // Only new pictures change what is in the cache.
+        self.maintenance_pending |= stopped || active.generating.load(Ordering::Relaxed);
+        self.active = None;
+        if stopped {
+            self.started = self.started.saturating_sub(1);
+            return true;
+        }
+        match result {
+            Ok(Made::Filmstrip { key, duration, images }) => {
+                self.invalidate(&key.path);
+                self.completed = Some((key.clone(), duration));
+                if mode != PlaylistThumbnails::None && self.hover.as_ref().is_none_or(|h| h.key == key) {
+                    self.replace_full(key, images.into_iter().map(Preview::from_bgra).collect());
+                }
+            }
+            Ok(Made::Representative { key, time, image }) => {
+                self.invalidate(&key.path);
+                self.remember(key, time, Some(Preview::from_bgra(image)));
+            }
+            Ok(Made::Cached { key, time, image }) => {
+                // It may have been made by another instance since the last
+                // lookup. Discard only negative entries for it.
+                self.entries.retain(|(k, _, p)| k != &key || p.is_some());
+                if self.full.as_ref().is_some_and(|(k, images)| k == &key && images.is_empty()) {
+                    self.drop_full();
+                }
+                self.remember(key, time, Some(Preview::from_bgra(image)));
+            }
+            Ok(Made::Nothing) => {}
+            Err(err) => {
+                log::debug!("playlist thumbnail generation: {err}");
+                self.message = Some(format!("Thumbnail generation failed: {err}"));
+            }
+        }
+        true
+    }
+
+    /// Starts on the next request: the file playing first.
+    fn start_request(&mut self, settings: &Settings, timeline: &TimelineThumbnails, current: &PlaybackState) -> bool {
+        // (The timeline's own worker may be at that file. The others can go
+        // ahead meanwhile.)
+        let free = |request: &Request| !timeline.busy_for(&request.path, request.stream);
+        let playing = current.file().zip(current.stream(TrackKind::Video)).and_then(|(path, stream)| {
+            self.queue
+                .position(path, |r| r.stream == Some(stream))
+                .or_else(|| self.queue.position(path, |r| r.stream.is_none()))
+        });
+        let next = playing
+            .filter(|&i| self.queue.iter().nth(i).is_some_and(free))
+            .or_else(|| self.queue.iter().position(free));
+        let Some(request) = next.and_then(|i| self.queue.remove(i)) else { return false };
+        self.started += 1;
+        let cfg = settings.engine_config();
+        let (generating, progress) = (Arc::new(AtomicBool::new(false)), Arc::new(GenerationProgress::new(1)));
+        let work = (request.clone(), generating.clone(), progress.clone());
+        let worker = Worker::spawn("playlist-thumbnails", move |out| {
+            super::background_priority::lower();
+            let (request, generating, progress) = work;
+            out.send(make_pictures(&request, &cfg, out.stop(), &generating, &progress));
+        });
+        match worker {
+            Ok(worker) => self.active = Some(Active { request, generating, progress, worker }),
+            Err(err) => self.message = Some(format!("Could not start thumbnail generation: {err}")),
+        }
+        true
+    }
+
     pub fn take_message(&mut self) -> Option<String> {
         self.message.take()
     }
@@ -813,12 +701,11 @@ impl PlaylistPreviews {
         self.completed.take()
     }
     pub fn clear(&mut self) {
-        self.worker = None;
+        self.active = None;
         self.cancel_hover();
-        self.inline_worker = None;
-        self.manual.clear();
-        self.missing_only.clear();
-        self.batch_total = 0;
+        self.reader.cancel();
+        self.queue.clear();
+        self.started = 0;
         self.pending.clear();
         self.hover = None;
         self.drop_full();
@@ -848,7 +735,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.timeline_thumbnails = false;
         settings.playlist_thumbnails = PlaylistThumbnails::StaticInline;
-        assert_eq!(PlaylistPreviews::mode(&settings), PlaylistThumbnails::StaticInline);
+        assert!(settings.playlist_thumbnails.inline());
         assert!(settings.playlist_thumbnail_auto_video);
         assert!(!settings.filmstrip_auto_video);
     }
@@ -858,15 +745,11 @@ mod tests {
         let mut settings = Settings::default();
         settings.playlist_thumbnails = PlaylistThumbnails::Inline;
         settings.timeline_thumbnails = true;
-        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20, directory: settings.cache_dir() };
+        let key = Key { path: "movie.mp4".into(), stream: 0, count: 20 };
         let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
         let default = make(5.0);
         let chosen = make(35.0);
-        let mut previews = PlaylistPreviews {
-            directory: Some(key.directory.clone()),
-            mode: Some(PlaylistThumbnails::Inline),
-            ..Default::default()
-        };
+        let mut previews = PlaylistPreviews { mode: Some(PlaylistThumbnails::Inline), ..Default::default() };
         previews.full = Some((key.clone(), vec![default.clone(), chosen.clone()]));
         assert!(Arc::ptr_eq(&previews.inline_pair(&key, 35., 5.).unwrap().image, &chosen.image));
         previews.drop_full();
@@ -881,7 +764,7 @@ mod tests {
     #[test]
     fn recent_scrub_sets_are_reused_and_invalidated() {
         let mut previews = PlaylistPreviews::default();
-        let make_key = |path: &str| Key { path: path.into(), stream: 0, count: 20, directory: "cache".into() };
+        let make_key = |path: &str| Key { path: path.into(), stream: 0, count: 20 };
         let make = |time| Preview::from_bgra(Thumbnail { time, image: image::RgbaImage::new(2, 2) });
         let a = make_key("a.mp4");
         let b = make_key("b.mp4");
@@ -893,84 +776,91 @@ mod tests {
         assert!(previews.scrub(&a, 5.0).is_none());
     }
 
+    fn request(name: &str, make: Make, force: bool) -> Request {
+        Request { path: name.into(), stream: Some(0), make, force }
+    }
+    fn missing(name: &str) -> Request {
+        request(name, Make::Filmstrip, false)
+    }
+
+    fn queued(previews: &PlaylistPreviews) -> Vec<Request> {
+        previews.queue.iter().cloned().collect()
+    }
+
+    /// Pretends that a worker started on the first request.
+    fn start_first(previews: &mut PlaylistPreviews) -> crate::ui::worker::Outlet<anyhow::Result<Made>> {
+        let request = previews.queue.remove(0).unwrap();
+        let (worker, outlet) = Worker::pair();
+        let progress = Arc::new(GenerationProgress::new(20));
+        previews.active = Some(Active { request, generating: Default::default(), progress, worker });
+        previews.started += 1;
+        outlet
+    }
+
     #[test]
-    fn missing_thumbnail_requests_preserve_forced_regeneration() {
+    fn a_forced_request_upgrades_the_one_waiting() {
         let mut previews = PlaylistPreviews::default();
-        let path = PathBuf::from("movie.mp4");
-        let request = (path.clone(), Some(0), false);
-        previews.generate_missing(path.clone(), Some(0));
-        previews.generate_missing(path.clone(), Some(0));
-        assert_eq!(previews.manual.len(), 1);
-        assert_eq!(previews.missing_only, vec![request.clone()]);
-        previews.regenerate(path.clone(), Some(0));
-        previews.generate_missing(path, Some(0));
-        assert_eq!(previews.manual.len(), 1);
-        assert!(previews.missing_only.is_empty());
-        assert_eq!(previews.manual.pop_front(), Some(request));
+        previews.enqueue(missing("movie.mp4"));
+        previews.enqueue(missing("movie.mp4"));
+        assert_eq!(queued(&previews), [missing("movie.mp4")]);
+        previews.enqueue(request("movie.mp4", Make::Filmstrip, true));
+        previews.enqueue(missing("movie.mp4"));
+        assert_eq!(queued(&previews), [request("movie.mp4", Make::Filmstrip, true)]);
+        // Also when one of them left the stream open.
+        let any_stream = Request { stream: None, ..missing("other.mp4") };
+        previews.enqueue(any_stream.clone());
+        previews.enqueue(request("other.mp4", Make::Filmstrip, true));
+        assert_eq!(queued(&previews)[1..], [Request { force: true, ..any_stream }]);
     }
 
     #[test]
     fn filmstrip_request_supersedes_pending_single_thumbnail() {
         let mut previews = PlaylistPreviews::default();
-        let path = PathBuf::from("movie.mp4");
-        previews.generate_representative(path.clone(), Some(0));
-        previews.generate_missing(path.clone(), Some(0));
-        previews.generate_representative(path.clone(), Some(0));
-        assert_eq!(previews.manual, VecDeque::from([(path, Some(0), false)]));
+        let single = request("movie.mp4", Make::Representative, false);
+        previews.enqueue(single.clone());
+        previews.enqueue(missing("movie.mp4"));
+        previews.enqueue(single);
+        assert_eq!(queued(&previews), [missing("movie.mp4")]);
     }
 
     #[test]
     fn removing_media_prunes_queue_and_cancels_active_generation() {
         let mut previews = PlaylistPreviews::default();
-        let a = PathBuf::from("a.mp4");
-        let b = PathBuf::from("b.mp4");
-        let c = PathBuf::from("c.mp4");
-        previews.generate_missing(a.clone(), Some(0));
-        let (path, stream, single) = previews.manual.pop_front().unwrap();
-        previews.missing_only.clear();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (_tx, result) = std::sync::mpsc::channel();
-        previews.worker = Some(Job {
-            kind: JobKind::Generate(path, stream, single),
-            cancel: cancel.clone(),
-            progress: Some(Arc::new(GenerationProgress::new(20))),
-            result,
-        });
-        previews.generate_missing(b.clone(), Some(0));
-        previews.generate_missing(c.clone(), Some(0));
-        assert!(previews.retain_generation(|p| p == c.as_path()));
-        assert!(cancel.load(Ordering::Relaxed));
-        assert!(previews.worker.is_some()); // Wait for acknowledgement before starting another job.
-        assert_eq!(previews.manual, VecDeque::from([(c.clone(), Some(0), false)]));
-        assert_eq!(previews.missing_only, vec![(c, Some(0), false)]);
+        previews.enqueue(missing("a.mp4"));
+        let outlet = start_first(&mut previews);
+        previews.enqueue(missing("b.mp4"));
+        previews.enqueue(missing("c.mp4"));
+        assert!(previews.retain_generation(|p| p == Path::new("c.mp4")));
+        assert!(outlet.stopped());
+        assert!(previews.active.is_some()); // Wait for acknowledgement before starting another job.
+        assert_eq!(queued(&previews), [missing("c.mp4")]);
         assert!(previews.progress().is_none());
-        previews.generate_missing(a, Some(0)); // Re-adding a cancelled file is allowed.
-        assert_eq!(previews.manual.len(), 2);
+        previews.enqueue(missing("a.mp4")); // Re-adding a cancelled file is allowed.
+        assert_eq!(previews.queue.len(), 2);
     }
 
     #[test]
     fn queued_thumbnail_requests_do_not_cancel_current_generation() {
         let mut previews = PlaylistPreviews::default();
-        let a = PathBuf::from("first.mp4");
-        let b = PathBuf::from("second.mp4");
-        let c = PathBuf::from("third.mp4");
-        previews.regenerate(a.clone(), Some(0));
-        let (path, stream, single) = previews.manual.pop_front().unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (_tx, result) = std::sync::mpsc::channel();
-        previews.worker = Some(Job {
-            kind: JobKind::Generate(path, stream, single),
-            cancel: cancel.clone(),
-            progress: Some(Arc::new(GenerationProgress::new(20))),
-            result,
-        });
-        previews.regenerate(b.clone(), Some(0));
-        previews.regenerate(c.clone(), Some(0));
-        previews.regenerate(a, Some(0));
-        previews.regenerate(b.clone(), Some(0));
-        assert!(!cancel.load(Ordering::Relaxed));
-        assert_eq!(previews.batch_total, 3);
-        assert_eq!(previews.manual.pop_front(), Some((b, Some(0), false)));
-        assert_eq!(previews.manual.pop_front(), Some((c, Some(0), false)));
+        let force = |name| request(name, Make::Filmstrip, true);
+        previews.enqueue(force("first.mp4"));
+        let outlet = start_first(&mut previews);
+        for name in ["second.mp4", "third.mp4", "first.mp4", "second.mp4"] {
+            previews.enqueue(force(name));
+        }
+        assert!(!outlet.stopped());
+        assert!(previews.progress().unwrap().label().ends_with("first.mp4 (1/3)"));
+        assert_eq!(queued(&previews), [force("second.mp4"), force("third.mp4")]);
+    }
+
+    #[test]
+    fn a_forced_request_waits_for_one_that_only_looks_in_the_cache() {
+        let mut previews = PlaylistPreviews::default();
+        previews.enqueue(missing("a.mp4"));
+        let _outlet = start_first(&mut previews);
+        previews.enqueue(missing("a.mp4"));
+        assert!(previews.queue.is_empty());
+        previews.enqueue(request("a.mp4", Make::Filmstrip, true));
+        assert_eq!(queued(&previews), [request("a.mp4", Make::Filmstrip, true)]);
     }
 }

@@ -24,21 +24,28 @@ pub mod cover;
 mod decoder;
 mod demux;
 pub mod disc;
+pub mod disk_cache;
 mod filters;
+mod gpu_device;
 #[cfg(has_dvdnav)]
 mod nav;
 mod present;
 pub mod probe;
+mod seek;
 #[cfg(has_dvdnav)]
 mod spu;
 mod subs;
 mod sync;
+#[cfg(test)]
+mod tests;
 pub mod thumbnails;
+mod tracks;
 pub mod types;
 mod upscale;
 mod video;
 pub mod waveform;
 
+use seek::{Progress, SeekRequest, Seeks};
 pub use subs::SUB_EXTS;
 pub use types::*;
 
@@ -59,6 +66,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
+use sync::{AtomicF64, AtomicSize, Versioned};
 
 /// How long audio must have run dry before video takes over the clock.
 const AUDIO_DRY_HANDOVER: f64 = 0.3;
@@ -66,20 +74,6 @@ const AUDIO_DRY_HANDOVER: f64 = 0.3;
 /// The loudest volume there is (1.0 = 100%). The slider, keys and wheel stop
 /// at `Settings::max_volume`; only a typed volume goes up to this.
 pub const MAX_VOLUME: f64 = 5.0;
-
-/// An `f64` stored in an `AtomicU64`.
-pub struct AtomicF64(AtomicU64);
-impl AtomicF64 {
-    pub fn new(v: f64) -> Self {
-        Self(AtomicU64::new(v.to_bits()))
-    }
-    pub fn get(&self) -> f64 {
-        f64::from_bits(self.0.load(Ordering::Acquire))
-    }
-    pub fn set(&self, v: f64) {
-        self.0.store(v.to_bits(), Ordering::Release)
-    }
-}
 
 /// Player-wide controls that persist across files.
 pub struct Controls {
@@ -94,14 +88,14 @@ pub struct Controls {
     pub video_hidden: AtomicBool,
     pub speed: AtomicF64,
     pub audio_delay: AtomicF64,
-    pub config: Mutex<EngineConfig>,
-    pub audio_fx: Mutex<(u64, AudioFx)>,
-    pub video_adjust: Mutex<(u64, VideoAdjust)>,
-    /// Largest useful output size in physical pixels (w << 32 | h).
-    pub target_size: AtomicU64,
-    /// The screen the window is on, in physical pixels (w << 32 | h; 0 until
-    /// known): pictures wait in the queue large enough for any window on it.
-    pub display_size: AtomicU64,
+    pub config: Versioned<EngineConfig>,
+    pub audio_fx: Versioned<AudioFx>,
+    pub video_adjust: Versioned<VideoAdjust>,
+    /// Largest useful output size in physical pixels.
+    pub target_size: AtomicSize,
+    /// The screen the window is on, in physical pixels (0 until known):
+    /// pictures wait in the queue large enough for any window on it.
+    pub display_size: AtomicSize,
     /// The UI has reported `target_size` (until then it is a 4K guess,
     /// which mustn't start GPU upscaling for a window that isn't open).
     pub target_known: AtomicBool,
@@ -111,15 +105,11 @@ pub struct Controls {
 }
 
 impl Controls {
-    pub fn target_size(&self) -> (u32, u32) {
-        let v = self.target_size.load(Ordering::Relaxed);
-        ((v >> 32) as u32, v as u32)
-    }
     /// `target`, or the whole screen if that is larger: the size to keep
     /// pictures at that are fitted to the window only as they are shown.
     pub fn room_for(&self, target: (u32, u32)) -> (u32, u32) {
-        let d = self.display_size.load(Ordering::Relaxed);
-        (target.0.max((d >> 32) as u32), target.1.max(d as u32))
+        let screen = self.display_size.get();
+        (target.0.max(screen.0), target.1.max(screen.1))
     }
     pub fn speed(&self) -> f64 {
         self.speed.get()
@@ -153,28 +143,6 @@ pub struct Standby {
     events: Vec<PlayerEvent>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SeekRequest {
-    pub target: f64,
-    pub relative: bool,
-    pub precise: bool,
-    /// Direction of a relative seek: -1 backward, 1 forward, 0 absolute.
-    /// Preserved when the request is converted to an absolute target.
-    pub direction: i8,
-    /// Playback position before the relative jump (seconds from media start).
-    /// Used only for non-precise, directional seeks.
-    pub origin: f64,
-}
-
-/// Where an exact seek goes (stream time), and the serial it gave each queue.
-/// They differ once a track was switched, which flushes only that one's queue.
-#[derive(Clone, Copy, Debug)]
-pub struct SeekTarget {
-    pub pts: f64,
-    pub video: i32,
-    pub audio: i32,
-}
-
 /// Everything shared by the threads of one opened file.
 pub struct SessionCtx {
     pub id: u64,
@@ -206,28 +174,29 @@ pub struct SessionCtx {
     pub audio_finished: AtomicI32,
     pub video_finished: AtomicI32,
     pub eof: AtomicBool,
-    pub seek_req: Mutex<Option<SeekRequest>>,
+    pub seeks: Seeks,
     pub demux_cv: Condvar,
     pub demux_lock: Mutex<()>,
-    /// Exact-seek target: decoders drop frames before it.
-    pub seek_target: Mutex<Option<SeekTarget>>,
-    pub seek_display: AtomicF64,
-    pub seeking: AtomicBool,
     pub step: AtomicBool,
     pub show_one: AtomicBool,
     pub stepped: AtomicBool,
     /// Time stamp of the picture on screen (NaN before the first). The clock
     /// runs on between pictures; frame stepping goes by this.
     pub shown_pts: AtomicF64,
+    /// When that picture has been shown for as long as it lasts
+    /// (`sync::now()` time; NaN before the first).
+    pub shown_until: AtomicF64,
     pub start_time: AtomicF64,
     pub duration: AtomicF64,
     pub switch_req: Mutex<Vec<(TrackKind, Option<TrackId>)>>,
     pub subs: subs::SubStore,
-    pub last_frame: Mutex<Option<present::LastFrame>>,
+    /// The picture on screen, as the presenter last showed it.
+    pub last_frame: Mutex<Option<sync::VideoFrame>>,
     /// A screenshot for the video thread to take from the next picture,
     /// downloaded whole: the one on screen was resized on the GPU.
     pub screenshot_req: Mutex<Option<PathBuf>>,
-    pub sub_canvas: AtomicU64,
+    /// Size of the canvas bitmap subtitles are positioned on.
+    pub sub_canvas: AtomicSize,
     /// `Some` while this session is preloaded as the next item: it opens,
     /// decodes and buffers, but shows and plays nothing, and its state and
     /// events reach the UI only when it takes over ([`SessionCtx::promote`]).
@@ -325,7 +294,7 @@ impl SessionCtx {
         drop(sb);
         log::debug!("session {} took over from {}", self.id, self.follows);
         (self.shared.wake)();
-        self.wake_demuxer();
+        self.wake_threads();
         true
     }
 
@@ -340,15 +309,67 @@ impl SessionCtx {
         waiting
     }
 
+    /// Ends playback with an error.
+    pub fn fail(&self, msg: String) {
+        if self.alive() {
+            self.update_state(|st| st.status = Status::Error(msg.clone()));
+            self.emit(PlayerEvent::Error(msg));
+        }
+    }
+
     pub fn wake(&self) {
         if self.is_current() {
             (self.shared.wake)();
         }
     }
 
-    /// Sets the target of the exact seek that just flushed the queues.
-    pub fn set_seek_target(&self, pts: Option<f64>) {
-        *self.seek_target.lock() = pts.map(|pts| SeekTarget { pts, video: self.vq.serial(), audio: self.aq.serial() });
+    /// Throws away everything read and decoded, before a jump. Decoders then
+    /// drop what comes before `from` (stream time), if there is one.
+    pub fn flush_queues(&self, from: Option<f64>) {
+        self.vq.flush_to(from);
+        self.aq.flush_to(from);
+        self.sq.flush();
+        self.subs.drop_open_ended();
+        self.abuf.flush(self.aq.serial());
+        self.frames.kick();
+    }
+
+    /// The demuxer has moved reading to `target` (stream time): makes
+    /// everything after it start over from there.
+    /// `exact`: at a keyframe before it, really, and what comes between isn't
+    /// to be played.
+    pub fn seeked(&self, target: f64, exact: bool, video_plays: bool) {
+        self.flush_queues(exact.then_some(target));
+        self.vclk.set(target, self.vq.serial());
+        self.eof.store(false, Ordering::Release);
+        if self.paused() {
+            self.show_one.store(true, Ordering::Release);
+            self.frames.kick();
+        }
+        if video_plays {
+            self.seeks.started(self.vq.serial());
+        } else {
+            self.seeks.end();
+        }
+        self.leave_end();
+        self.wake();
+    }
+
+    /// Playback that had ended goes on (or is paused somewhere else).
+    pub fn leave_end(&self) {
+        self.update_state(|st| {
+            if st.status == Status::Ended {
+                st.status = if self.paused() { Status::Paused } else { Status::Playing };
+            }
+        });
+    }
+
+    /// Whether the disc's navigator decides where reading goes.
+    pub fn plays_disc(&self) -> bool {
+        #[cfg(has_dvdnav)]
+        return self.nav.lock().is_some();
+        #[cfg(not(has_dvdnav))]
+        false
     }
 
     /// Wakes every thread that waits because playback is paused or its queue
@@ -412,47 +433,81 @@ impl SessionCtx {
 
     /// Playback position in seconds from the start of the media.
     pub fn position(&self) -> f64 {
-        if self.seeking.load(Ordering::Acquire) {
-            return self.seek_display.get();
+        let clock = match self.seeks.progress(self.vq.serial()) {
+            Progress::Done => self.master_clock(),
+            // Sound plays from the target on already.
+            Progress::Landing if self.audio_is_master() => self.master_clock(),
+            Progress::Landing | Progress::Asked => f64::NAN,
+        };
+        if !clock.is_finite() {
+            return self.seeks.place();
         }
-        let start = self.start_time.get();
-        let m = self.master_clock();
-        if m.is_finite() {
-            let d = self.duration.get();
-            let p = (m - start).max(0.0);
-            if d > 0.0 { p.min(d) } else { p }
-        } else {
-            self.seek_display.get()
-        }
+        let d = self.duration.get();
+        let p = (clock - self.start_time.get()).max(0.0);
+        if d > 0.0 { p.min(d) } else { p }
     }
 
-    pub fn request_seek(&self, req: SeekRequest) {
-        let base = if self.seeking.load(Ordering::Acquire) { self.seek_display.get() } else { self.position() };
-        let mut target = if req.relative { (base + req.target).max(0.0) } else { req.target.max(0.0) };
+    /// Whether a seek hasn't got its picture on screen yet.
+    pub fn seeking(&self) -> bool {
+        self.seeks.progress(self.vq.serial()) != Progress::Done
+    }
+
+    /// Asks for a seek to `target` seconds from the start of the media.
+    pub fn seek_to(&self, target: f64) {
+        self.seek(target, 0.0);
+    }
+
+    /// Asks for a jump of `delta` seconds: exactly, or (`rough`) up to half as
+    /// far again or only half as far, if that saves decoding.
+    pub fn seek_by(&self, delta: f64, rough: bool) {
+        self.seek(self.position() + delta, if rough { delta.abs() / 2.0 } else { 0.0 });
+    }
+
+    /// Decodes again from where playback is: for a decoder that needs a
+    /// keyframe, or a paused picture that settings changed.
+    pub fn seek_here(&self) {
+        self.seek_to(self.position());
+    }
+
+    fn seek(&self, target: f64, slack: f64) {
         // Jumps past the end would add up otherwise, and the first one back
         // wouldn't leave it.
         let duration = self.duration.get();
-        if duration > 0.0 {
-            target = target.min(duration);
-        }
-        // Preserve both the direction and the starting position when
-        // converting a relative seek into a coalesced absolute request.
-        let abs = SeekRequest {
-            target,
-            relative: false,
-            precise: req.precise,
-            direction: req.direction,
-            origin: if req.relative { base } else { target },
-        };
-        {
-            // The demuxer takes the request under this lock and clears
-            // `seeking` when it is done: it must not get there first.
-            let mut slot = self.seek_req.lock();
-            self.seek_display.set(target);
-            self.seeking.store(true, Ordering::Release);
-            *slot = Some(abs);
-        }
+        let end = if duration > 0.0 { duration } else { f64::INFINITY };
+        self.seeks.ask(SeekRequest { target: target.max(0.0).min(end), slack });
         self.wake_demuxer();
+    }
+
+    /// Memory held by packets waiting to be decoded.
+    pub fn queued_bytes(&self) -> usize {
+        self.vq.bytes() + self.aq.bytes() + self.sq.bytes()
+    }
+
+    /// Whether the UI asked the demuxer for something it hasn't taken yet.
+    pub fn demuxer_asked(&self) -> bool {
+        !self.alive()
+            || self.seeks.ready(self.vq.serial())
+            || !self.switch_req.lock().is_empty()
+            || self.cover_redo.load(Ordering::Acquire)
+    }
+
+    /// The demuxer waits up to `ms` milliseconds for `wake_demuxer`, unless
+    /// what it waits for is `ready` already.
+    pub fn demuxer_wait(&self, ms: u64, ready: impl FnOnce() -> bool) {
+        // `wake_demuxer` takes this lock: nothing asked for from here on is missed.
+        let mut g = self.demux_lock.lock();
+        if !ready() {
+            self.demux_cv.wait_for(&mut g, std::time::Duration::from_millis(ms));
+        }
+    }
+
+    /// Ends every wait on the queues for good, so the threads can stop.
+    pub fn abort_queues(&self) {
+        self.vq.abort();
+        self.aq.abort();
+        self.sq.abort();
+        self.frames.abort();
+        self.abuf.abort();
     }
 }
 
@@ -479,11 +534,7 @@ impl Session {
     fn shutdown(mut self) {
         let ctx = self.ctx.clone();
         ctx.abort.store(true, Ordering::Release);
-        ctx.vq.abort();
-        ctx.aq.abort();
-        ctx.sq.abort();
-        ctx.frames.abort();
-        ctx.abuf.abort();
+        ctx.abort_queues();
         ctx.wake_demuxer();
         // Join in the background so switching files never blocks the UI.
         if let Some(h) = self.demux.take() {
@@ -537,23 +588,21 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
         audio_finished: AtomicI32::new(-1),
         video_finished: AtomicI32::new(-1),
         eof: AtomicBool::new(false),
-        seek_req: Mutex::new(None),
+        seeks: Seeks::new(),
         demux_cv: Condvar::new(),
         demux_lock: Mutex::new(()),
-        seek_target: Mutex::new(None),
-        seek_display: AtomicF64::new(0.0),
-        seeking: AtomicBool::new(false),
         step: AtomicBool::new(false),
         show_one: AtomicBool::new(false),
         stepped: AtomicBool::new(false),
         shown_pts: AtomicF64::new(f64::NAN),
+        shown_until: AtomicF64::new(f64::NAN),
         start_time: AtomicF64::new(0.0),
         duration: AtomicF64::new(0.0),
         switch_req: Mutex::new(Vec::new()),
         subs: subs::SubStore::new(),
         last_frame: Mutex::new(None),
         screenshot_req: Mutex::new(None),
-        sub_canvas: AtomicU64::new(0),
+        sub_canvas: AtomicSize::new((0, 0)),
         standby_flag: AtomicBool::new(standby.is_some()),
         standby: Mutex::new(standby),
         follows,
@@ -572,7 +621,7 @@ fn new_session(controls: &Arc<Controls>, shared: &Arc<Shared>, source: &MediaSou
 }
 
 fn start_session(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) -> Session {
-    ctx.seek_display.set(opts.start_at.unwrap_or(0.0));
+    ctx.seeks.set_place(opts.start_at.unwrap_or(0.0));
     let c = ctx.clone();
     let demux = std::thread::Builder::new()
         .name("demux".into())
@@ -624,11 +673,11 @@ impl Player {
                 video_hidden: AtomicBool::new(false),
                 speed: AtomicF64::new(1.0),
                 audio_delay: AtomicF64::new(0.0),
-                config: Mutex::new(config),
-                audio_fx: Mutex::new((0, AudioFx::default())),
-                video_adjust: Mutex::new((0, VideoAdjust::default())),
-                target_size: AtomicU64::new((3840u64 << 32) | 2160),
-                display_size: AtomicU64::new(0),
+                config: Versioned::new(config),
+                audio_fx: Versioned::new(AudioFx::default()),
+                video_adjust: Versioned::new(VideoAdjust::default()),
+                target_size: AtomicSize::new((3840, 2160)),
+                display_size: AtomicSize::new((0, 0)),
                 target_known: AtomicBool::new(false),
                 output: Mutex::new(Weak::new()),
             }),
@@ -780,14 +829,7 @@ impl Player {
             ctx.vclk.set_paused(paused);
             if was && !paused && ctx.stepped.swap(false, Ordering::AcqRel) {
                 // Frame stepping desynchronised audio; realign precisely.
-                let pos = ctx.position();
-                ctx.request_seek(SeekRequest {
-                    target: pos,
-                    relative: false,
-                    precise: true,
-                    direction: 0,
-                    origin: 0.0,
-                });
+                ctx.seek_here();
             }
             ctx.update_state(|st| {
                 if matches!(st.status, Status::Playing | Status::Paused) {
@@ -802,7 +844,7 @@ impl Player {
     pub fn toggle_pause(&mut self) {
         let ended = self.with_state(|s| s.status == Status::Ended);
         if ended {
-            self.seek(0.0, false, true);
+            self.seek_to(0.0);
             self.set_paused(false);
             return;
         }
@@ -810,30 +852,26 @@ impl Player {
         self.set_paused(p);
     }
 
-    /// Seeks to `target` seconds (or by `target` seconds if `relative`).
-    pub fn seek(&mut self, target: f64, relative: bool, precise: bool) {
-        if !target.is_finite() {
+    /// Seeks to `target` seconds, exactly. May be called as often as the
+    /// pointer moves: a seek starts once the one before shows its picture,
+    /// and of those asked for meanwhile only the last one does.
+    pub fn seek_to(&mut self, target: f64) {
+        self.seek(target, |ctx| ctx.seek_to(target));
+    }
+
+    /// Jumps `delta` seconds: exactly, or (`rough`) to a keyframe near there.
+    pub fn seek_by(&mut self, delta: f64, rough: bool) {
+        self.seek(delta, |ctx| ctx.seek_by(delta, rough));
+    }
+
+    fn seek(&mut self, secs: f64, ask: impl FnOnce(&SessionCtx)) {
+        if !secs.is_finite() {
             return;
         }
         self.adopt();
         if let Some(s) = &self.session {
-            let direction = if relative {
-                if target > 0.0 {
-                    1
-                } else if target < 0.0 {
-                    -1
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            s.ctx.request_seek(SeekRequest { target, relative, precise, direction, origin: 0.0 });
-            s.ctx.update_state(|st| {
-                if st.status == Status::Ended {
-                    st.status = if s.ctx.paused() { Status::Paused } else { Status::Playing };
-                }
-            });
+            ask(&s.ctx);
+            s.ctx.leave_end();
         }
     }
 
@@ -856,15 +894,8 @@ impl Player {
             // From the picture on screen (or the one on its way there), not
             // the clock, which is somewhere between two of them.
             let shown = s.ctx.shown_pts.get() - s.ctx.start_time.get();
-            let pos =
-                if shown.is_finite() && !s.ctx.seeking.load(Ordering::Acquire) { shown } else { s.ctx.position() };
-            s.ctx.request_seek(SeekRequest {
-                target: (pos - fd).max(0.0),
-                relative: false,
-                precise: true,
-                direction: 0,
-                origin: 0.0,
-            });
+            let pos = if shown.is_finite() && !s.ctx.seeking() { shown } else { s.ctx.position() };
+            s.ctx.seek_to(pos - fd);
             s.ctx.stepped.store(true, Ordering::Release);
         }
     }
@@ -919,28 +950,18 @@ impl Player {
     }
 
     pub fn set_audio_fx(&self, fx: AudioFx) {
-        let mut g = self.controls.audio_fx.lock();
-        if g.1 != fx {
-            g.0 += 1;
-            g.1 = fx;
-        }
+        self.controls.audio_fx.set(fx);
     }
 
     pub fn set_video_adjust(&self, adj: VideoAdjust) {
-        let mut g = self.controls.video_adjust.lock();
-        if g.1 != adj {
-            g.0 += 1;
-            g.1 = adj;
-        }
-        drop(g);
+        self.controls.video_adjust.set(adj);
         // Re-show the current picture with the new filters when paused (and
         // cover art always: it isn't decoded again otherwise).
         if let Some(s) = &self.session
             && !s.ctx.redo_cover()
             && self.paused()
         {
-            let pos = s.ctx.position();
-            s.ctx.request_seek(SeekRequest { target: pos, relative: false, precise: true, direction: 0, origin: 0.0 });
+            s.ctx.seek_here();
         }
     }
 
@@ -951,12 +972,7 @@ impl Player {
         }
         // (The presenter notices changes to its own scaling by itself.)
         let shaders = upscale::ShaderSetKey::of(&cfg);
-        let changed = {
-            let mut c = self.controls.config.lock();
-            let changed = upscale::ShaderSetKey::of(&c) != shaders;
-            *c = cfg;
-            changed
-        };
+        let changed = self.controls.config.set(cfg).is_some_and(|old| upscale::ShaderSetKey::of(&old) != shaders);
         if changed && let Some(s) = &self.session {
             s.ctx.redo_cover();
         }
@@ -970,8 +986,8 @@ impl Player {
         // Weak: the UI's last layout keeps this.
         let ctx = self.session.as_ref().map(|s| Arc::downgrade(&s.ctx));
         move |w, h| {
-            let size = ((w.max(16) as u64) << 32) | h.max(16) as u64;
-            let before = c.target_size.swap(size, Ordering::Relaxed);
+            let size = (w.max(16), h.max(16));
+            let before = c.target_size.swap(size);
             c.target_known.store(true, Ordering::Relaxed);
             // A paused presenter redoes the picture now, not at its next look.
             if before != size
@@ -985,7 +1001,7 @@ impl Player {
     /// Tells the engine the size of the screen the window is on, in physical
     /// pixels.
     pub fn set_display_size(&self, w: u32, h: u32) {
-        self.controls.display_size.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
+        self.controls.display_size.set((w, h));
     }
 
     pub fn select_track(&self, kind: TrackKind, id: Option<TrackId>) {
@@ -1003,11 +1019,7 @@ impl Player {
                 s.ctx.subs.select_external(None);
             }
             s.ctx.switch_req.lock().push((kind, id));
-            s.ctx.update_state(|st| match kind {
-                TrackKind::Video => st.selected.video = id,
-                TrackKind::Audio => st.selected.audio = id,
-                TrackKind::Subtitle => st.selected.subtitle = id,
-            });
+            s.ctx.update_state(|st| st.selected.set(kind, id));
             s.ctx.wake_demuxer();
             (self.shared.wake)();
         }
@@ -1030,13 +1042,7 @@ impl Player {
 
     /// Size of the canvas bitmap subtitles are positioned on.
     pub fn subtitle_canvas(&self) -> (u32, u32) {
-        self.session
-            .as_ref()
-            .map(|s| {
-                let v = s.ctx.sub_canvas.load(Ordering::Relaxed);
-                ((v >> 32) as u32, v as u32)
-            })
-            .unwrap_or((0, 0))
+        self.session.as_ref().map_or((0, 0), |s| s.ctx.sub_canvas.get())
     }
 
     /// Saves the current picture at its native resolution.
@@ -1051,8 +1057,7 @@ impl Player {
         // the next one whole. Without playback, decode this one again.
         *s.ctx.screenshot_req.lock() = Some(path);
         if self.paused() || s.ctx.eof.load(Ordering::Acquire) {
-            let pos = s.ctx.position();
-            s.ctx.request_seek(SeekRequest { target: pos, relative: false, precise: true, direction: 0, origin: 0.0 });
+            s.ctx.seek_here();
         }
     }
 
@@ -1093,8 +1098,7 @@ pub fn init(verbose: bool) {
 /// Closes GPU devices (hardware decoding, GPU upscaling) that nothing has
 /// used for `idle`. Call it every second or so.
 pub fn release_idle_devices(idle: std::time::Duration) {
-    decoder::release_idle_hw(idle);
-    upscale::release_idle(idle);
+    gpu_device::release_idle(idle);
     disc::release_idle();
 }
 

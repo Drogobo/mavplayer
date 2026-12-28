@@ -23,13 +23,23 @@ pub const AUDIO_EXTS: &[&str] = &[
 ];
 pub const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8", "pls"];
 
+fn extension(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Whether the name says it is music.
+pub fn is_audio_path(p: &Path) -> bool {
+    AUDIO_EXTS.contains(&extension(p).as_str())
+}
+
 pub fn is_media_path(p: &Path) -> bool {
-    let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let ext = extension(p);
     VIDEO_EXTS.contains(&ext.as_str()) || AUDIO_EXTS.contains(&ext.as_str()) || ext == "iso"
 }
 
 #[derive(Clone, Debug)]
 pub struct PlaylistItem {
+    /// Stays with the item while it moves in the playlist.
     pub id: u64,
     pub source: MediaSource,
     pub title: Option<String>,
@@ -49,6 +59,27 @@ impl PlaylistItem {
             (Some(t), None) => t.clone(),
             _ => self.source.display_name(),
         }
+    }
+
+    pub fn file(&self) -> Option<&Path> {
+        match &self.source {
+            MediaSource::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// A file with video, or one that may turn out to have some.
+    pub fn may_have_video(&self) -> bool {
+        self.may_have(self.video_stream)
+    }
+
+    pub fn may_have_audio(&self) -> bool {
+        self.may_have(self.audio_stream)
+    }
+
+    fn may_have(&self, stream: Option<usize>) -> bool {
+        let known = self.probed && self.duration.is_some();
+        self.file().is_some() && (stream.is_some() || !known)
     }
 }
 
@@ -71,8 +102,12 @@ impl Selection {
     pub fn contains(&self, id: u64) -> bool {
         self.ids.contains(&id)
     }
+    /// The selected ones of `items`, in their order.
+    pub fn items<'a>(&'a self, items: &'a [PlaylistItem]) -> impl Iterator<Item = &'a PlaylistItem> {
+        items.iter().filter(|it| self.contains(it.id))
+    }
     pub fn ids(&self, items: &[PlaylistItem]) -> Vec<u64> {
-        items.iter().filter(|it| self.contains(it.id)).map(|it| it.id).collect()
+        self.items(items).map(|it| it.id).collect()
     }
     pub fn single(&mut self, id: u64) {
         self.ids.clear();
@@ -170,6 +205,16 @@ impl Playlist {
         self.rng.wrapping_mul(0x2545F4914F6CDD1D)
     }
 
+    /// One of `len` items, by chance.
+    pub fn any_index(len: usize) -> usize {
+        (Self::new(RepeatMode::Off, true).rand() % len.max(1) as u64) as usize
+    }
+
+    /// Where the item with this id is now (its index changes, its id doesn't).
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.items.iter().position(|it| it.id == id)
+    }
+
     pub fn shuffle(&self) -> bool {
         self.shuffle
     }
@@ -212,6 +257,23 @@ impl Playlist {
         }
     }
 
+    fn new_item(&mut self, source: MediaSource) -> PlaylistItem {
+        let id = self.next_id;
+        self.next_id += 1;
+        PlaylistItem {
+            id,
+            source,
+            title: None,
+            artist: None,
+            duration: None,
+            video_stream: None,
+            audio_stream: None,
+            has_subtitles: false,
+            probed: false,
+            failed: false,
+        }
+    }
+
     pub fn add(&mut self, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
         self.insert(self.items.len(), sources)
     }
@@ -220,25 +282,7 @@ impl Playlist {
     /// the indices they now occupy.
     pub fn insert(&mut self, at: usize, sources: Vec<MediaSource>) -> std::ops::Range<usize> {
         let start = at.min(self.items.len());
-        let new: Vec<PlaylistItem> = sources
-            .into_iter()
-            .map(|s| {
-                let id = self.next_id;
-                self.next_id += 1;
-                PlaylistItem {
-                    id,
-                    source: s,
-                    title: None,
-                    artist: None,
-                    duration: None,
-                    video_stream: None,
-                    audio_stream: None,
-                    has_subtitles: false,
-                    probed: false,
-                    failed: false,
-                }
-            })
-            .collect();
+        let new: Vec<PlaylistItem> = sources.into_iter().map(|source| self.new_item(source)).collect();
         let n = new.len();
         let end = start + n;
         self.items.splice(start..start, new);
@@ -277,25 +321,11 @@ impl Playlist {
         for source in sources {
             let item = match old.get_mut(&source).and_then(VecDeque::pop_front) {
                 Some(item) => item,
-                None => {
-                    self.next_id += 1;
-                    PlaylistItem {
-                        id: self.next_id - 1,
-                        source,
-                        title: None,
-                        artist: None,
-                        duration: None,
-                        video_stream: None,
-                        audio_stream: None,
-                        has_subtitles: false,
-                        probed: false,
-                        failed: false,
-                    }
-                }
+                None => self.new_item(source),
             };
             self.items.push(item);
         }
-        self.current = current_id.and_then(|id| self.items.iter().position(|it| it.id == id));
+        self.current = current_id.and_then(|id| self.index_of(id));
         self.rebuild_order();
         true
     }
@@ -415,7 +445,7 @@ impl Playlist {
     /// Translate the grabbed row's displacement to the leading edge of the group.
     pub fn group_drop_gap(&self, ids: &[u64], anchor: u64, target_row: usize) -> Option<usize> {
         let ids: HashSet<u64> = ids.iter().copied().collect();
-        let from = self.items.iter().position(|it| it.id == anchor)?;
+        let from = self.index_of(anchor)?;
         let first = self.items.iter().position(|it| ids.contains(&it.id))?;
         let last = self.items.iter().rposition(|it| ids.contains(&it.id))?;
         let target_row = target_row.min(self.items.len().saturating_sub(1));
@@ -702,13 +732,19 @@ fn scan_dir(dir: &Path, out: &mut Vec<MediaSource>, depth: u32, seen: &mut HashS
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-    for p in entries {
-        if p.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false) {
-            continue;
-        }
-        if p.is_dir() {
+    // Listing the folder also says what is a folder, except for links.
+    let is_dir = |e: &std::fs::DirEntry| match e.file_type() {
+        Ok(t) if !t.is_symlink() => t.is_dir(),
+        _ => e.path().is_dir(),
+    };
+    let mut entries: Vec<(PathBuf, bool)> = rd
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| (e.path(), is_dir(&e)))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    for (p, is_dir) in entries {
+        if is_dir {
             if depth < 8 {
                 scan_dir(&p, out, depth + 1, seen);
             }
@@ -723,6 +759,11 @@ fn scan_dir(dir: &Path, out: &mut Vec<MediaSource>, depth: u32, seen: &mut HashS
 }
 
 pub fn source_for_path(p: &Path) -> MediaSource {
+    // The name of a media file settles it, without a look at the disk (a disc
+    // image may be of a DVD).
+    if is_media_path(p) && extension(p) != "iso" {
+        return MediaSource::File(p.to_path_buf());
+    }
     disc::is_disc_source(p).unwrap_or_else(|| MediaSource::File(p.to_path_buf()))
 }
 

@@ -8,11 +8,11 @@
 //! converts them to BGRA.
 
 use super::av::{self, ff};
+use super::gpu_device;
 use super::present::output_size;
 use super::types::*;
 use std::os::raw::{c_int, c_void};
 use std::path::PathBuf;
-use std::ptr;
 use std::sync::OnceLock;
 
 macro_rules! shader {
@@ -190,7 +190,7 @@ pub fn setup_filter(ctx: *mut ff::AVFilterContext, plan: &Plan) -> anyhow::Resul
             return Ok(());
         }
         if let Some(dev) = device() {
-            (*ctx).hw_device_ctx = dev; // ownership moves to the filter
+            (*ctx).hw_device_ctx = dev.into_raw(); // ownership moves to the filter
         }
         let src = plan.shaders.source()?;
         if src.iter().any(|b| !b.is_ascii_whitespace()) {
@@ -229,84 +229,17 @@ fn shader_cache() -> Option<&'static str> {
         .as_deref()
 }
 
-struct Device(*mut ff::AVBufferRef);
-unsafe impl Send for Device {}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        unsafe { ff::av_buffer_unref(&mut self.0) };
-    }
-}
-
-enum Slot {
-    Untried,
-    Unavailable,
-    /// The device, and when it was last seen in use.
-    Ready(Device, std::time::Instant),
-}
-
-/// One Vulkan device for the whole process. Creating one takes a second or
-/// more on some drivers; without it each libplacebo filter makes its own.
-static DEVICE: parking_lot::Mutex<Slot> = parking_lot::Mutex::new(Slot::Untried);
-
-/// A new reference to the shared Vulkan device, creating it on first use.
-fn device() -> Option<*mut ff::AVBufferRef> {
-    let mut slot = DEVICE.lock();
-    if let Slot::Untried = *slot {
-        let t0 = std::time::Instant::now();
-        let mut buf = ptr::null_mut();
-        let r = unsafe {
-            ff::av_hwdevice_ctx_create(
-                &mut buf,
-                ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
-                ptr::null(),
-                ptr::null_mut(),
-                0,
-            )
-        };
-        *slot = if r < 0 || buf.is_null() {
-            log::warn!("no Vulkan device for GPU upscaling: {}", av::err_str(r));
-            Slot::Unavailable
-        } else {
-            log::debug!("upscale: Vulkan device ready in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
-            Slot::Ready(Device(buf), std::time::Instant::now())
-        };
-    }
-    match &mut *slot {
-        Slot::Ready(d, used) => {
-            *used = std::time::Instant::now();
-            let r = unsafe { ff::av_buffer_ref(d.0) };
-            (!r.is_null()).then_some(r)
-        }
-        _ => None,
-    }
-}
-
-/// Closes the Vulkan device once no filter has held it for `idle` (call it
-/// every second or so). It is tens of MB of driver memory.
-pub fn release_idle(idle: std::time::Duration) {
-    let Some(mut slot) = DEVICE.try_lock() else { return };
-    let Slot::Ready(d, used) = &mut *slot else { return };
-    if unsafe { ff::av_buffer_get_ref_count(d.0) } > 1 {
-        *used = std::time::Instant::now();
-    } else if used.elapsed() >= idle {
-        log::debug!("upscale: closing the idle Vulkan device");
-        *slot = Slot::Untried;
-    }
+/// The one Vulkan device for the whole process; without it each libplacebo
+/// filter makes its own.
+fn device() -> Option<gpu_device::DeviceRef> {
+    gpu_device::get(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN)
 }
 
 /// Starts creating the Vulkan device in the background when a GPU upscaler
 /// is chosen, so the first picture doesn't wait for it.
 pub fn prewarm(cfg: &EngineConfig) {
     if cfg.upscaler.needs_libplacebo() && available() {
-        std::thread::Builder::new()
-            .name("vulkan-init".into())
-            .spawn(|| {
-                if let Some(mut d) = device() {
-                    unsafe { ff::av_buffer_unref(&mut d) };
-                }
-            })
-            .ok();
+        std::thread::Builder::new().name("vulkan-init".into()).spawn(|| drop(device())).ok();
     }
 }
 
@@ -364,17 +297,9 @@ mod tests {
     fn shader_graph_upscales_frames() {
         use super::super::av::Frame;
         use super::super::filters::Graph;
-        match device() {
-            Some(mut d) if available() => unsafe { ff::av_buffer_unref(&mut d) },
-            Some(mut d) => {
-                unsafe { ff::av_buffer_unref(&mut d) };
-                eprintln!("skipped: no libplacebo/Vulkan");
-                return;
-            }
-            None => {
-                eprintln!("skipped: no libplacebo/Vulkan");
-                return;
-            }
+        if device().is_none() || !available() {
+            eprintln!("skipped: no libplacebo/Vulkan");
+            return;
         }
         for (u, mode) in [
             (Upscaler::Anime4K, Anime4KMode::A),
@@ -399,7 +324,7 @@ mod tests {
                 assert!(ff::av_frame_get_buffer(f.0, 0) >= 0);
                 for (i, v) in [(0usize, 100u8), (1, 128), (2, 128)] {
                     let rows = if i == 0 { 180 } else { 90 };
-                    ptr::write_bytes((*f.0).data[i], v, (*f.0).linesize[i] as usize * rows);
+                    std::ptr::write_bytes((*f.0).data[i], v, (*f.0).linesize[i] as usize * rows);
                 }
             }
             // Playback feeds a steady stream; libplacebo times its output

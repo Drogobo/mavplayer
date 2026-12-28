@@ -40,6 +40,14 @@ pub enum InputEvent {
     Changed,
 }
 
+#[derive(Clone, Copy)]
+pub struct InputColors {
+    pub text: Hsla,
+    pub placeholder: Hsla,
+    pub selection: Hsla,
+    pub cursor: Hsla,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     pub content: SharedString,
@@ -50,13 +58,13 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
-    pub colors: (Hsla, Hsla, Hsla, Hsla), // text, placeholder, selection, cursor
+    pub colors: InputColors,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
 
 impl TextInput {
-    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>, colors: InputColors) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -67,13 +75,14 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
-            colors: (gpui::white(), gpui::hsla(0., 0., 1., 0.4), gpui::hsla(0.65, 0.8, 0.6, 0.35), gpui::white()),
+            colors,
         }
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.content = text.into();
         let n = self.content.len();
+        self.marked_range = None;
         self.selected_range = 0..n;
         self.selection_reversed = false;
         cx.notify();
@@ -204,18 +213,6 @@ impl TextInput {
         }
         cx.notify()
     }
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
-    }
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
@@ -232,7 +229,7 @@ impl TextInput {
         self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
     }
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        offset_from_utf16(&self.content, range_utf16.start)..offset_from_utf16(&self.content, range_utf16.end)
     }
     fn previous_boundary(&self, offset: usize) -> usize {
         self.content.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
@@ -243,6 +240,20 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
+}
+
+/// The byte offset in `text` of a UTF-16 one (input methods count in those).
+fn offset_from_utf16(text: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
 }
 
 impl EntityInputHandler for TextInput {
@@ -304,11 +315,12 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|nr| nr.start + range.start..nr.end + range.end)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        // The caret within the new text, as UTF-16 offsets into it.
+        let caret = match new_selected_range_utf16 {
+            Some(r) => offset_from_utf16(new_text, r.start)..offset_from_utf16(new_text, r.end),
+            None => new_text.len()..new_text.len(),
+        };
+        self.selected_range = range.start + caret.start..range.start + caret.end;
         cx.notify();
     }
     fn bounds_for_range(
@@ -391,9 +403,9 @@ impl Element for TextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
-        let (text_c, ph_c, sel_c, cur_c) = input.colors;
+        let colors = input.colors;
         let (display_text, text_color) =
-            if content.is_empty() { (input.placeholder.clone(), ph_c) } else { (content, text_c) };
+            if content.is_empty() { (input.placeholder.clone(), colors.placeholder) } else { (content, colors.text) };
         let run = TextRun {
             len: display_text.len(),
             font: style.font(),
@@ -429,7 +441,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    cur_c,
+                    colors.cursor,
                 )),
             )
         } else {
@@ -439,7 +451,7 @@ impl Element for TextElement {
                         point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
                         point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
-                    sel_c,
+                    colors.selection,
                 )),
                 None,
             )

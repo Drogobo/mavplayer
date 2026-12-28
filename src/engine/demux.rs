@@ -1,20 +1,23 @@
-//! The demuxer thread: opens the input, starts the decoder threads and keeps
-//! their packet queues filled. Also executes seeks and track switches.
+//! The demuxer thread: opens the input, starts the decoder threads
+//! (`tracks.rs`) and keeps their packet queues filled. Also executes seeks
+//! and track switches.
 
 use super::av::{self, Dict, FormatCtx, Packet, ff};
-use super::decoder::{Decoder, open_codec};
+use super::sync::PacketQueue;
+use super::tracks::Components;
 use super::types::*;
-use super::{LoadOptions, SessionCtx, audio, present, subs, video};
+use super::{LoadOptions, SeekRequest, SessionCtx, subs};
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
-const MIN_FRAMES: usize = 25;
+/// Packets are read until each decoder has more than `MIN_FRAMES` waiting and
+/// enough seconds, or all of them together this much memory.
+pub(super) const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MIN_FRAMES: usize = 25;
 /// Read-ahead for files and discs, in seconds (streams use the network cache setting).
 const LOCAL_READ_AHEAD_SECS: f64 = 3.0;
 /// A source that fails to read for this long, over and over, has ended.
@@ -23,22 +26,6 @@ const READ_ERROR_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) unsafe extern "C" fn interrupt_cb(opaque: *mut c_void) -> c_int {
     let ctx = unsafe { &*(opaque as *const SessionCtx) };
     (!ctx.alive()) as c_int
-}
-
-/// A running decoder thread for one stream.
-pub(super) struct Component {
-    pub stream: usize,
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-impl Component {
-    pub fn stop(self) {
-        self.stop.store(true, Ordering::Release);
-        for t in self.threads {
-            let _ = t.join();
-        }
-    }
 }
 
 pub fn open_input(source: &MediaSource, cfg: &EngineConfig, ctx: Option<&SessionCtx>) -> anyhow::Result<FormatCtx> {
@@ -212,6 +199,8 @@ pub fn build_media_info(ic: &FormatCtx, source: &MediaSource) -> MediaInfo {
                 title: av::dict_get(ch.metadata, "title").unwrap_or_else(|| format!("Chapter {}", i + 1)),
             });
         }
+        // The first title and artist among the audio streams' tags.
+        let (mut audio_title, mut audio_artist) = (None, None);
         for i in 0..ic.nb_streams() {
             let st = &*ic.stream(i);
             let par = &*st.codecpar;
@@ -221,12 +210,10 @@ pub fn build_media_info(ic: &FormatCtx, source: &MediaSource) -> MediaInfo {
                 ff::AVMediaType::AVMEDIA_TYPE_SUBTITLE => TrackKind::Subtitle,
                 _ => continue,
             };
-            // Ogg/Vorbis-style streams keep tags on the stream.
-            if info.title.is_none() {
-                info.title = av::dict_get(st.metadata, "title").filter(|_| kind == TrackKind::Audio);
-            }
-            if info.artist.is_none() && kind == TrackKind::Audio {
-                info.artist = av::dict_get(st.metadata, "artist");
+            let title = av::dict_get(st.metadata, "title");
+            if kind == TrackKind::Audio {
+                audio_title = audio_title.or_else(|| title.clone());
+                audio_artist = audio_artist.or_else(|| av::dict_get(st.metadata, "artist"));
             }
             let disp = st.disposition;
             let fr = ff::av_guess_frame_rate(ic.0, ic.stream(i), ptr::null_mut());
@@ -235,7 +222,7 @@ pub fn build_media_info(ic: &FormatCtx, source: &MediaSource) -> MediaInfo {
                 kind,
                 codec: av::codec_name(par.codec_id),
                 language: av::dict_get(st.metadata, "language"),
-                title: av::dict_get(st.metadata, "title").filter(|_| kind != TrackKind::Audio || info.title.is_some()),
+                title,
                 default: disp & ff::AV_DISPOSITION_DEFAULT as c_int != 0,
                 forced: disp & ff::AV_DISPOSITION_FORCED as c_int != 0,
                 hearing_impaired: disp & ff::AV_DISPOSITION_HEARING_IMPAIRED as c_int != 0,
@@ -254,7 +241,7 @@ pub fn build_media_info(ic: &FormatCtx, source: &MediaSource) -> MediaInfo {
                 external_path: None,
             });
         }
-        // Don't repeat the container title as every audio track's name.
+        info.take_audio_tags(audio_title, audio_artist);
         info
     }
 }
@@ -298,146 +285,51 @@ pub(super) fn stream_index(id: Option<TrackId>) -> Option<usize> {
     }
 }
 
-pub(super) fn start_component(
-    ctx: &Arc<SessionCtx>,
-    ic: &FormatCtx,
-    kind: TrackKind,
-    idx: usize,
-    cfg: &EngineConfig,
-) -> anyhow::Result<Component> {
-    let stream = ic.stream(idx);
-    unsafe { (*stream).discard = ff::AVDiscard::AVDISCARD_DEFAULT };
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut threads = Vec::new();
-    match kind {
-        TrackKind::Video => {
-            // Cover art is one picture: no hardware device for it.
-            let cover = unsafe { (*stream).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int != 0 };
-            let opened = open_codec(stream, cfg.decoder_threads, (!cover).then_some(cfg.hwdec), None)?;
-            let hw = opened.hw.as_ref().map(|h| h.name.clone());
-            let decoder_name = opened.decoder_name.clone();
-            let dec = Decoder::new(opened, ctx.vq.clone(), stop.clone());
-            let info = video::StreamInfo::from_stream(ic, idx);
-            ctx.update_state(|st| {
-                st.video = Some(VideoParams {
-                    width: info.width,
-                    height: info.height,
-                    display_aspect: info.display_aspect(),
-                    hwdec: hw.clone(),
-                    fps: info.fps,
-                    decoder: decoder_name.clone(),
-                    ..Default::default()
-                })
-            });
-            ctx.video_active.store(!info.attached_pic, Ordering::Release);
-            ctx.cover_art.store(info.attached_pic, Ordering::Release);
-            let (c, s) = (ctx.clone(), stop.clone());
-            threads.push(spawn("video-dec", move || video::run_decoder(c, dec, info, s)));
-            let (c, s) = (ctx.clone(), stop.clone());
-            threads.push(spawn("present", move || present::run(c, s)));
-        }
-        TrackKind::Audio => {
-            let opened = open_codec(stream, cfg.decoder_threads, None, None)?;
-            let decoder_name = opened.decoder_name.clone();
-            let par = unsafe { &*(*stream).codecpar };
-            let in_rate = par.sample_rate;
-            let in_layout = av::channel_layout_name(&par.ch_layout);
-            let in_format = av::sample_fmt_name(par.format);
-            let media_channels = par.ch_layout.nb_channels;
-            let tb = unsafe { (*stream).time_base };
-            let dec = Decoder::new(opened, ctx.aq.clone(), stop.clone());
-            // Opening a device can take a while (or hang on a broken sound
-            // server), so do it on the audio thread. Video shows its first
-            // frame immediately and starts moving once audio is ready.
-            let token = ctx.audio_tokens.fetch_add(1, Ordering::Relaxed) + 1;
-            ctx.audio_pending.store(token, Ordering::Release);
-            let (c, s, cfg) = (ctx.clone(), stop.clone(), cfg.clone());
-            threads.push(spawn("audio-dec", move || {
-                let pending = PendingAudio(&c, token);
-                let publish = |fmt: &audio::OutFormat| {
-                    c.update_state(|st| {
-                        st.audio = Some(AudioParams {
-                            decoder: decoder_name.clone(),
-                            in_rate,
-                            in_layout: in_layout.clone(),
-                            in_format: in_format.clone(),
-                            out_rate: fmt.rate,
-                            out_channels: fmt.channels,
-                            device: fmt.device.clone(),
-                        })
-                    });
-                    c.audio_active.store(true, Ordering::Release);
-                };
-                // Preloaded next item: continue on the device that is playing now.
-                if let Some((link, fmt)) = audio::adopt_output(&c, &s, &cfg, media_channels, token) {
-                    log::debug!("audio queued gaplessly on the open output");
-                    publish(&fmt);
-                    // `audio_pending` stays set until the output switches over.
-                    std::mem::forget(pending);
-                    audio::run_decoder(c.clone(), dec, tb, fmt, s);
-                    audio::finish_output(&link, c.id, None);
-                    return;
-                }
-                log::debug!("startup: opening audio device at {:.0} ms", crate::ms_since_start());
-                match audio::open_output(c.clone(), s.clone(), &cfg, media_channels) {
-                    Ok((out_thread, fmt, link)) => {
-                        log::info!("audio output ready: {} ({} Hz, {} ch)", fmt.device, fmt.rate, fmt.channels);
-                        publish(&fmt);
-                        drop(pending);
-                        audio::run_decoder(c.clone(), dec, tb, fmt, s);
-                        audio::finish_output(&link, c.id, Some(out_thread));
-                    }
-                    Err(e) => {
-                        log::warn!("audio output failed: {e:#}");
-                        c.emit(PlayerEvent::Warning(format!("No audio output: {e}")));
-                        drop(pending);
-                        // Keep the demuxer from stalling on a full audio queue,
-                        // and tell it when the track ends.
-                        while let Some(p) = c.aq.get(&s) {
-                            if p.pkt.is_empty() {
-                                c.audio_finished.store(p.serial, Ordering::Release);
-                                c.wake_demuxer();
-                            }
-                        }
-                    }
-                }
-            }));
-        }
-        TrackKind::Subtitle => {
-            let opened = open_codec(stream, 1, None, cfg.sub_charset.as_deref())?;
-            let tb = unsafe { (*stream).time_base };
-            let (c, s) = (ctx.clone(), stop.clone());
-            let q = ctx.sq.clone();
-            ctx.subs.clear_embedded();
-            // DVDs played with their menus draw subpictures (and buttons) themselves.
-            #[cfg(has_dvdnav)]
-            if let Some(ov) = ctx.spu_overlay.lock().clone() {
-                drop(opened);
-                threads.push(spawn("sub-dec", move || super::spu::run_decoder(c, ov, q, tb, s)));
-                return Ok(Component { stream: idx, stop, threads });
+/// The tracks to start with: those `chosen` (a reload keeps them) as far as
+/// they exist, otherwise the preferred ones.
+fn starting_tracks(ic: &FormatCtx, info: &MediaInfo, cfg: &EngineConfig, chosen: Option<&Selected>) -> Selected {
+    let mut tracks = choose_tracks(ic, info, cfg);
+    if let Some(chosen) = chosen {
+        let exists = |kind, id: Option<TrackId>| id.is_none() || info.tracks_of(kind).any(|t| Some(t.id) == id);
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            if exists(kind, chosen.get(kind)) {
+                tracks.set(kind, chosen.get(kind));
             }
-            threads.push(spawn("sub-dec", move || subs::run_decoder(c, opened, q, tb, s)));
         }
+        // (An external file is no stream: `load_external_subs` selects it.)
+        tracks.subtitle = chosen.subtitle.filter(|&id| exists(TrackKind::Subtitle, Some(id)));
     }
-    Ok(Component { stream: idx, stop, threads })
+    tracks
 }
 
-/// Clears `audio_pending` when dropped, unless a newer audio component has
-/// taken over the flag in the meantime.
-struct PendingAudio<'a>(&'a SessionCtx, u64);
-
-impl Drop for PendingAudio<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.audio_pending.compare_exchange(self.1, 0, Ordering::AcqRel, Ordering::Relaxed);
+/// Loads external subtitles: those asked for first, then the files named
+/// like the media next to it. The first is selected if it was asked for or
+/// nothing else is (`embedded`: a subtitle track of the file plays).
+fn load_external_subs(
+    ctx: &Arc<SessionCtx>,
+    source: &MediaSource,
+    opts: &LoadOptions,
+    cfg: &EngineConfig,
+    embedded: bool,
+) {
+    let mut files = opts.external_subs.clone();
+    if cfg.auto_load_subs
+        && let MediaSource::File(p) = source
+    {
+        let sidecars = subs::find_sidecar_subtitles(p, &cfg.sub_langs);
+        files.extend(sidecars.into_iter().filter(|s| !opts.external_subs.contains(s)));
     }
-}
-
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
-    std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn thread")
+    let select_first = match &opts.tracks {
+        Some(t) => matches!(t.subtitle, Some(TrackId::External(_))),
+        None => (!embedded && cfg.show_subs) || !opts.external_subs.is_empty(),
+    };
+    for (n, p) in files.into_iter().enumerate() {
+        subs::load_external_async(ctx.clone(), p, n == 0 && select_first);
+    }
 }
 
 pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
-    let cfg = ctx.controls.config.lock().clone();
+    let cfg = ctx.controls.config.get();
     let _hold = match &source {
         MediaSource::Dvd { path, .. } => super::disc::hold(path),
         _ => None,
@@ -451,14 +343,7 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
     }
     let ic = match open_input(&source, &cfg, Some(&ctx)) {
         Ok(ic) => ic,
-        Err(e) => {
-            if ctx.alive() {
-                let msg = e.to_string();
-                ctx.update_state(|st| st.status = Status::Error(msg.clone()));
-                ctx.emit(PlayerEvent::Error(msg));
-            }
-            return;
-        }
+        Err(e) => return ctx.fail(e.to_string()),
     };
     if !ctx.alive() {
         return;
@@ -470,60 +355,24 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
         unsafe { (*ic.stream(i)).discard = ff::AVDiscard::AVDISCARD_ALL };
     }
 
-    let mut selected = choose_tracks(&ic, &info, &cfg);
-    if let Some(t) = &opts.tracks {
-        let has = |kind, id: Option<TrackId>| id.is_none() || info.tracks_of(kind).any(|t| Some(t.id) == id);
-        if has(TrackKind::Video, t.video) {
-            selected.video = t.video;
-        }
-        if has(TrackKind::Audio, t.audio) {
-            selected.audio = t.audio;
-        }
-        // (An external file is no stream: selected below.)
-        selected.subtitle = t.subtitle.filter(|&id| has(TrackKind::Subtitle, Some(id)));
-    }
-    let mut video_c: Option<Component> = None;
-    let mut audio_c: Option<Component> = None;
-    let mut sub_c: Option<Component> = None;
-
-    if let Some(i) = stream_index(selected.audio) {
-        match start_component(&ctx, &ic, TrackKind::Audio, i, &cfg) {
-            Ok(c) => {
-                log::debug!("startup: audio decoder ready at {:.0} ms", crate::ms_since_start());
-                audio_c = Some(c)
-            }
+    let mut selected = starting_tracks(&ic, &info, &cfg, opts.tracks.as_ref());
+    let mut comps = Components::default();
+    for kind in [TrackKind::Audio, TrackKind::Video, TrackKind::Subtitle] {
+        match comps.switch(&ctx, &ic, kind, stream_index(selected.get(kind)), &cfg) {
+            Ok(true) => log::debug!("startup: {kind:?} decoder ready at {:.0} ms", crate::ms_since_start()),
+            Ok(false) => {}
             Err(e) => {
-                log::warn!("audio: {e}");
-                selected.audio = None;
+                log::warn!("{kind:?} track: {e}");
+                if kind == TrackKind::Video {
+                    ctx.emit(PlayerEvent::Warning(format!("Video: {e}")));
+                }
+                selected.set(kind, None);
             }
         }
     }
-    if let Some(i) = stream_index(selected.video) {
-        match start_component(&ctx, &ic, TrackKind::Video, i, &cfg) {
-            Ok(c) => {
-                log::debug!("startup: video decoder ready at {:.0} ms", crate::ms_since_start());
-                video_c = Some(c)
-            }
-            Err(e) => {
-                ctx.emit(PlayerEvent::Warning(format!("Video: {e}")));
-                selected.video = None;
-            }
-        }
-    }
-    if let Some(i) = stream_index(selected.subtitle) {
-        match start_component(&ctx, &ic, TrackKind::Subtitle, i, &cfg) {
-            Ok(c) => sub_c = Some(c),
-            Err(e) => {
-                log::warn!("subtitles: {e}");
-                selected.subtitle = None;
-            }
-        }
-    }
-    if audio_c.is_none() && video_c.is_none() {
-        let msg = "No playable audio or video streams".to_string();
-        ctx.update_state(|st| st.status = Status::Error(msg.clone()));
-        ctx.emit(PlayerEvent::Error(msg));
-        return;
+    if !comps.has(TrackKind::Audio) && !comps.has(TrackKind::Video) {
+        comps.stop(&ctx);
+        return ctx.fail("No playable audio or video streams".to_string());
     }
 
     let paused = ctx.paused();
@@ -533,329 +382,324 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, opts: LoadOptions) {
         st.status = if paused { Status::Paused } else { Status::Playing };
     });
     ctx.emit(PlayerEvent::Loaded);
-
-    // External subtitles: explicit ones first, then same-name files next to the media.
-    let mut ext = opts.external_subs.clone();
-    if cfg.auto_load_subs
-        && let MediaSource::File(p) = &source
-    {
-        let given = ext.len();
-        ext.extend(subs::find_sidecar_subtitles(p, &cfg.sub_langs));
-        let sidecars = ext.split_off(given);
-        ext.extend(sidecars.into_iter().filter(|s| !opts.external_subs.contains(s)));
-    }
-    let select_first = match &opts.tracks {
-        Some(t) => matches!(t.subtitle, Some(TrackId::External(_))),
-        None => (selected.subtitle.is_none() && cfg.show_subs) || !opts.external_subs.is_empty(),
-    };
-    for (n, p) in ext.into_iter().enumerate() {
-        subs::load_external_async(ctx.clone(), p, n == 0 && select_first);
-    }
-
+    load_external_subs(&ctx, &source, &opts, &cfg, selected.subtitle.is_some());
     if let Some(t) = opts.start_at.filter(|t| *t > 0.5) {
-        ctx.request_seek(super::SeekRequest { target: t, relative: false, precise: true, direction: 0, origin: 0.0 });
+        ctx.seek_to(t);
     }
 
-    let mut pkt = Packet::new();
-    let mut was_paused = false;
-    let mut eof_reported = false;
-    // Since when every read has failed.
-    let mut failing: Option<Instant> = None;
-    while ctx.alive() {
-        // Pause network streams at the protocol level (e.g. RTSP).
-        let paused = ctx.paused();
-        if paused != was_paused {
-            unsafe {
-                if paused {
-                    ff::av_read_pause(ic.0);
-                } else {
-                    ff::av_read_play(ic.0);
-                }
-            }
-            was_paused = paused;
-        }
-
-        // Track switches.
-        let switches: Vec<_> = std::mem::take(&mut *ctx.switch_req.lock());
-        if !switches.is_empty() {
-            let pos = ctx.position();
-            // Seek to where playback is, so the new track starts here rather
-            // than where reading has got to. Turning one off (or picking an
-            // external subtitle file) needs none: it would only interrupt.
-            let mut started = false;
-            for (kind, id) in switches {
-                let slot = match kind {
-                    TrackKind::Video => &mut video_c,
-                    TrackKind::Audio => &mut audio_c,
-                    TrackKind::Subtitle => &mut sub_c,
-                };
-                let target = stream_index(id);
-                if slot.as_ref().map(|c| c.stream) == target {
-                    continue;
-                }
-                if let Some(c) = slot.take() {
-                    unsafe { (*ic.stream(c.stream)).discard = ff::AVDiscard::AVDISCARD_ALL };
-                    match kind {
-                        TrackKind::Audio => {
-                            ctx.audio_active.store(false, Ordering::Release);
-                            ctx.aq.flush();
-                            ctx.abuf.flush(ctx.aq.serial());
-                        }
-                        TrackKind::Video => {
-                            ctx.video_active.store(false, Ordering::Release);
-                            ctx.cover_art.store(false, Ordering::Release);
-                            ctx.vq.flush();
-                            ctx.frames.clear();
-                        }
-                        TrackKind::Subtitle => {
-                            ctx.sq.flush();
-                            ctx.subs.clear_embedded();
-                        }
-                    }
-                    c.stop();
-                }
-                if let Some(i) = target {
-                    match start_component(&ctx, &ic, kind, i, &cfg) {
-                        Ok(c) => {
-                            *slot = Some(c);
-                            started = true;
-                        }
-                        Err(e) => ctx.emit(PlayerEvent::Warning(format!("Could not switch track: {e}"))),
-                    }
-                }
-                if kind == TrackKind::Video && video_c.is_none() {
-                    *ctx.last_frame.lock() = None;
-                    *ctx.shared.frame_slot.lock() = None;
-                }
-            }
-            ctx.emit(PlayerEvent::TracksChanged);
-            if started && info.seekable {
-                ctx.request_seek(super::SeekRequest {
-                    target: pos,
-                    relative: false,
-                    precise: true,
-                    direction: 0,
-                    origin: 0.0,
-                });
-            }
-        }
-
-        // Seeks.
-        // Release the request lock before performing potentially slow seeks.
-        let request = ctx.seek_req.lock().take();
-        if let Some(req) = request {
-            let start = ctx.start_time.get();
-            let dur = ctx.duration.get();
-            let mut target = req.target.max(0.0);
-            if dur > 0.0 {
-                target = target.min((dur - 0.05).max(0.0));
-            }
-            let ts = ((start + target) * ff::AV_TIME_BASE as f64) as i64;
-            // Approximate relative seeks choose a keyframe nearest the target,
-            // but never on the opposite side of the original playback position.
-            // Exact and absolute seeks retain their previous ranges.
-            let origin_ts = ((start + req.origin.max(0.0)) * ff::AV_TIME_BASE as f64) as i64;
-            let (min_ts, max_ts) = if req.precise {
-                (i64::MIN, ts)
-            } else if req.direction > 0 {
-                (origin_ts.saturating_add(1).min(ts), i64::MAX)
-            } else if req.direction < 0 {
-                (i64::MIN, origin_ts.saturating_sub(1).max(ts))
-            } else {
-                (i64::MIN, i64::MAX)
-            };
-            let r = unsafe { ff::avformat_seek_file(ic.0, -1, min_ts, ts, max_ts, 0) };
-            let r = if r < 0 {
-                // Old demuxers may not support avformat_seek_file. Preserve
-                // direction in the fallback instead of always seeking backward.
-                let flags = if !req.precise && req.direction > 0 { 0 } else { ff::AVSEEK_FLAG_BACKWARD as c_int };
-                unsafe { ff::av_seek_frame(ic.0, -1, ts, flags) }
-            } else {
-                r
-            };
-            if r < 0 {
-                log::warn!("seek failed: {}", av::err_str(r));
-                ctx.seeking.store(false, Ordering::Release);
-                if eof_reported {
-                    // `Player::seek` took it for playing again.
-                    ctx.update_state(|st| st.status = Status::Ended);
-                }
-            } else {
-                ctx.vq.flush();
-                ctx.aq.flush();
-                ctx.sq.flush();
-                ctx.subs.drop_open_ended();
-                ctx.abuf.flush(ctx.aq.serial());
-                ctx.set_seek_target(req.precise.then_some(start + target));
-                ctx.vclk.set(start + target, ctx.vq.serial());
-                ctx.eof.store(false, Ordering::Release);
-                eof_reported = false;
-                if ctx.paused() {
-                    ctx.show_one.store(true, Ordering::Release);
-                }
-                ctx.frames.kick();
-                if video_c.is_none() || !ctx.video_active.load(Ordering::Acquire) {
-                    // Nothing visual will clear the flag; audio clock will be valid soon.
-                    ctx.seeking.store(false, Ordering::Release);
-                }
-                ctx.update_state(|st| {
-                    if st.status == Status::Ended {
-                        st.status = if ctx.paused() { Status::Paused } else { Status::Playing };
-                    }
-                });
-            }
-            ctx.wake();
-        }
-
-        // Cover art to decode again (`SessionCtx::redo_cover`).
-        if ctx.cover_redo.swap(false, Ordering::AcqRel) {
-            queue_attached_pic(&ctx, &ic, &video_c, true);
-        }
-
-        // Back-pressure: stop reading when every queue has enough.
-        let enough = |q: &super::sync::PacketQueue, active: bool| !active || q.len() > MIN_FRAMES;
+    let mut demuxer = Demuxer {
         // How far to read ahead. A stream needs a cushion against the
         // network; a file or disc only against a slow disk, and every second
         // of a high-bitrate film read ahead is several MB held in memory.
-        let ahead = if matches!(source, MediaSource::Url(_)) {
-            cfg.network_cache_secs.min(if info.is_live { 4.0 } else { 120.0 })
+        read_ahead: match &source {
+            MediaSource::Url(_) => cfg.network_cache_secs.min(if info.is_live { 4.0 } else { 120.0 }),
+            _ => cfg.network_cache_secs.min(LOCAL_READ_AHEAD_SECS),
+        }
+        .max(1.0),
+        ctx: ctx.clone(),
+        ic,
+        cfg,
+        seekable: info.seekable,
+        comps,
+        pkt: Packet::new(),
+        source_paused: false,
+        end_reported: false,
+        failing: None,
+        cover_serial: -1,
+    };
+    while ctx.alive() {
+        demuxer.step();
+    }
+    ctx.abort_queues();
+    demuxer.comps.stop(&ctx);
+}
+
+/// Reads an opened input for as long as its session lives.
+struct Demuxer {
+    ctx: Arc<SessionCtx>,
+    ic: FormatCtx,
+    cfg: EngineConfig,
+    seekable: bool,
+    /// In seconds.
+    read_ahead: f64,
+    comps: Components,
+    pkt: Packet,
+    /// The source was told to pause (network streams).
+    source_paused: bool,
+    /// Playback has reached the end, and whoever cares knows.
+    end_reported: bool,
+    /// Since when every read has failed.
+    failing: Option<Instant>,
+    /// The serial the cover art was last queued for.
+    cover_serial: i32,
+}
+
+impl Demuxer {
+    /// Does what was asked of it, then reads a packet or waits.
+    fn step(&mut self) {
+        self.pause_source();
+        let switches = std::mem::take(&mut *self.ctx.switch_req.lock());
+        if !switches.is_empty() {
+            self.switch_tracks(switches);
+        }
+        if let Some(req) = self.ctx.seeks.take(self.ctx.vq.serial()) {
+            self.seek(req);
+        }
+        // Cover art to decode again (`SessionCtx::redo_cover`).
+        if self.ctx.cover_redo.swap(false, Ordering::AcqRel) {
+            self.queue_cover_art(true);
+        }
+
+        let cached = self.cache_ahead();
+        self.report_cache(cached);
+        let full = self.queues_full(cached);
+        let eof = self.ctx.eof.load(Ordering::Acquire);
+        if !full && !(eof && !self.ctx.seeks.waiting()) {
+            self.read();
+            return;
+        }
+        if eof {
+            super::preload_next(&self.ctx);
+            self.report_end();
+        }
+        // Paused, or with the end reported, nothing changes until this
+        // thread is woken for it (`wake_threads`). With enough queued there
+        // is at least a second to spare. The end of a file should be noticed
+        // at once: the next item may follow.
+        let ms = if self.end_reported || self.ctx.paused() {
+            100
+        } else if eof {
+            10
         } else {
-            cfg.network_cache_secs.min(LOCAL_READ_AHEAD_SECS)
+            40
         };
-        let total = ctx.vq.bytes() + ctx.aq.bytes() + ctx.sq.bytes();
-        let cached = cache_ahead(&ctx, &ic, &audio_c, &video_c);
-        let full = total > MAX_QUEUE_BYTES
-            || (enough(&ctx.vq, video_c.is_some() && ctx.video_active.load(Ordering::Acquire))
-                && enough(&ctx.aq, audio_c.is_some())
-                && cached > ahead.max(1.0));
-        update_cache_state(&ctx, cached, read_until(&ctx, &ic, &audio_c, &video_c), audio_c.is_some());
-        if full || (ctx.eof.load(Ordering::Acquire) && ctx.seek_req.lock().is_none()) {
-            if ctx.eof.load(Ordering::Acquire) {
-                super::preload_next(&ctx);
-                let audio_done = audio_c.is_none()
-                    || (ctx.audio_finished.load(Ordering::Acquire) == ctx.aq.serial() && ctx.abuf.is_empty());
-                let video_done = video_c.is_none()
-                    || !ctx.video_active.load(Ordering::Acquire)
-                    || (ctx.video_finished.load(Ordering::Acquire) == ctx.vq.serial() && ctx.frames.len() == 0);
-                if audio_done && video_done && !ctx.paused() && !eof_reported && ctx.is_current() {
-                    eof_reported = true;
-                    if !super::advance(&ctx) {
-                        ctx.update_state(|st| st.status = Status::Ended);
-                        ctx.emit(PlayerEvent::EndOfFile);
-                    }
+        self.ctx.demuxer_wait(ms, || self.ctx.demuxer_asked());
+    }
+
+    /// Pauses network streams at the protocol level (e.g. RTSP).
+    fn pause_source(&mut self) {
+        let paused = self.ctx.paused();
+        if paused != self.source_paused {
+            self.source_paused = paused;
+            unsafe {
+                if paused {
+                    ff::av_read_pause(self.ic.0);
+                } else {
+                    ff::av_read_play(self.ic.0);
                 }
             }
-            let mut g = ctx.demux_lock.lock();
-            // Once the end is reported, nothing changes until a seek, a track
-            // switch, a pause or a stop, which all wake this thread: no need to
-            // poll 100 times a second. (A seek asked for just before the lock
-            // was taken would not wake it, hence the check.)
-            let ended = eof_reported && ctx.seek_req.lock().is_none() && ctx.switch_req.lock().is_empty();
-            // With enough queued there is at least a second to spare, and
-            // nothing at all to do while paused.
-            let wait = if ended || (full && ctx.paused()) {
-                100
-            } else if full && !ctx.eof.load(Ordering::Acquire) {
-                40
-            } else {
-                10
-            };
-            let asked = ctx.seek_req.lock().is_some() || !ctx.switch_req.lock().is_empty();
-            if !asked && ctx.alive() {
-                ctx.demux_cv.wait_for(&mut g, Duration::from_millis(wait));
-            }
-            continue;
         }
+    }
 
-        let r = unsafe { ff::av_read_frame(ic.0, pkt.0) };
+    fn switch_tracks(&mut self, switches: Vec<(TrackKind, Option<TrackId>)>) {
+        let ctx = &self.ctx;
+        let pos = ctx.position();
+        let mut started = false;
+        for (kind, id) in switches {
+            match self.comps.switch(ctx, &self.ic, kind, stream_index(id), &self.cfg) {
+                Ok(s) => started |= s,
+                Err(e) => {
+                    // `Player::select_track` took it for the one playing.
+                    ctx.update_state(|st| st.selected.set(kind, None));
+                    ctx.emit(PlayerEvent::Warning(format!("Could not switch track: {e}")));
+                }
+            }
+        }
+        ctx.emit(PlayerEvent::TracksChanged);
+        // Seek to where playback is, so the new track starts here rather
+        // than where reading has got to. Turning one off (or picking an
+        // external subtitle file) needs none: it would only interrupt.
+        if started && self.seekable {
+            ctx.seek_to(pos);
+        }
+    }
+
+    fn seek(&mut self, req: SeekRequest) {
+        let ctx = &self.ctx;
+        let start = ctx.start_time.get();
+        let dur = ctx.duration.get();
+        let target = if dur > 0.0 { req.target.min((dur - 0.05).max(0.0)) } else { req.target };
+        let keyframe = self.keyframe_near(start + target, req.slack);
+        if let Err(e) = self.seek_file(keyframe.unwrap_or(start + target)) {
+            log::warn!("{e}");
+            ctx.seeks.end();
+            if self.end_reported {
+                // `Player::seek` took it for playing again.
+                ctx.update_state(|st| st.status = Status::Ended);
+            }
+            ctx.wake();
+            return;
+        }
+        self.end_reported = false;
+        ctx.seeked(start + target, keyframe.is_none(), self.comps.video_plays(ctx));
+    }
+
+    /// Moves reading to the last keyframe before `target` (stream time).
+    fn seek_file(&self, target: f64) -> anyhow::Result<()> {
+        let ts = (target * ff::AV_TIME_BASE as f64) as i64;
+        unsafe {
+            if ff::avformat_seek_file(self.ic.0, -1, i64::MIN, ts, ts, 0) >= 0 {
+                return Ok(());
+            }
+            // Old demuxers may not support avformat_seek_file.
+            av::check(ff::av_seek_frame(self.ic.0, -1, ts, ff::AVSEEK_FLAG_BACKWARD as c_int), "seek failed")?;
+        }
+        Ok(())
+    }
+
+    /// Where to seek for the keyframe nearest to `target` (stream time), if
+    /// there is one less than `slack` seconds away, as far as the file's index
+    /// is known.
+    fn keyframe_near(&self, target: f64, slack: f64) -> Option<f64> {
+        /// The index has decoding times. A picture is shown a little later.
+        const SHOWN_LATER: f64 = 0.25;
+        if slack <= 0.0 {
+            return None;
+        }
+        unsafe {
+            let stream = usize::try_from(ff::av_find_default_stream_index(self.ic.0)).ok()?;
+            let st = self.ic.stream(stream);
+            let secs = |ts| av::ts_to_secs(ts, (*st).time_base);
+            let wanted = (target / secs(1)) as i64;
+            [ff::AVSEEK_FLAG_BACKWARD as c_int, 0]
+                .into_iter()
+                .filter_map(|flags| ff::avformat_index_get_entry_from_timestamp(st, wanted, flags).as_ref())
+                .map(|e| secs(e.timestamp))
+                .filter(|at| (at - target).abs() < slack)
+                .min_by(|a, b| (a - target).abs().total_cmp(&(b - target).abs()))
+                .map(|at| at + SHOWN_LATER)
+        }
+    }
+
+    /// Tells everyone playback has ended, once everything read has played.
+    fn report_end(&mut self) {
+        let ctx = &self.ctx;
+        if self.end_reported || ctx.paused() || !ctx.is_current() || !self.comps.drained(ctx) {
+            return;
+        }
+        self.end_reported = true;
+        if !super::advance(ctx) {
+            ctx.update_state(|st| st.status = Status::Ended);
+            ctx.emit(PlayerEvent::EndOfFile);
+        }
+    }
+
+    fn read(&mut self) {
+        let r = unsafe { ff::av_read_frame(self.ic.0, self.pkt.0) };
         if r < 0 {
-            // A failed I/O context (after FFmpeg's own reconnect attempts)
-            // won't recover either: end the input rather than retry forever.
-            let at_eof = r == ff::AVERROR_EOF
-                || unsafe {
-                    let pb = (*ic.0).pb;
-                    !pb.is_null() && (ff::avio_feof(pb) != 0 || (*pb).error < 0)
-                };
-            let since = *failing.get_or_insert_with(|| {
-                if !at_eof {
-                    log::warn!("read error: {}", av::err_str(r));
-                }
-                Instant::now()
-            });
-            // Demuxers with their own connections (RTSP) have no I/O context
-            // to tell a lost one by: don't wait for it forever.
-            let gave_up = r != av::EAGAIN && since.elapsed() > READ_ERROR_TIMEOUT;
-            if (at_eof || gave_up || r == ff::AVERROR_EXIT) && !ctx.eof.swap(true, Ordering::AcqRel) {
-                if video_c.is_some() {
-                    ctx.vq.put_drain();
-                }
-                if audio_c.is_some() {
-                    ctx.aq.put_drain();
-                }
-                if sub_c.is_some() {
-                    ctx.sq.put_drain();
-                }
+            let ended = self.read_failed(r);
+            let ctx = &self.ctx;
+            if ended && !ctx.eof.load(Ordering::Acquire) {
+                self.comps.drain(ctx);
             }
-            let mut g = ctx.demux_lock.lock();
-            ctx.demux_cv.wait_for(&mut g, Duration::from_millis(10));
-            continue;
+            ctx.demuxer_wait(10, || ctx.demuxer_asked());
+            return;
         }
-        failing = None;
+        self.failing = None;
+        let ctx = &self.ctx;
         ctx.eof.store(false, Ordering::Release);
-        let si = pkt.stream_index() as usize;
-        if audio_c.as_ref().is_some_and(|c| c.stream == si) {
-            ctx.aq.put(pkt.take());
-        } else if video_c.as_ref().is_some_and(|c| c.stream == si) {
-            let attached = unsafe { (*ic.stream(si)).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int != 0 };
-            if !attached {
-                ctx.vq.put(pkt.take());
-            } else {
-                pkt.unref();
+        let stream = self.pkt.stream_index() as usize;
+        match self.comps.kind_of(stream) {
+            Some(TrackKind::Audio) => ctx.aq.put(self.pkt.take()),
+            // Cover art comes from `attached_pic` instead, see below.
+            Some(TrackKind::Video) if self.is_cover_art(stream) => self.pkt.unref(),
+            Some(TrackKind::Video) => ctx.vq.put(self.pkt.take()),
+            Some(TrackKind::Subtitle) => ctx.sq.put(self.pkt.take()),
+            None => self.pkt.unref(),
+        }
+        self.queue_cover_art(false);
+    }
+
+    /// Reading failed with `error`. Says whether that is the end of the input.
+    fn read_failed(&mut self, error: c_int) -> bool {
+        // A failed I/O context (after FFmpeg's own reconnect attempts)
+        // won't recover either: end the input rather than retry forever.
+        let at_eof = error == ff::AVERROR_EOF
+            || unsafe {
+                let pb = (*self.ic.0).pb;
+                !pb.is_null() && (ff::avio_feof(pb) != 0 || (*pb).error < 0)
+            };
+        let since = *self.failing.get_or_insert_with(|| {
+            if !at_eof {
+                log::warn!("read error: {}", av::err_str(error));
             }
-        } else if sub_c.as_ref().is_some_and(|c| c.stream == si) {
-            ctx.sq.put(pkt.take());
-        } else {
-            pkt.unref();
-        }
-        // Cover art is delivered once via `attached_pic`, not by the demuxer.
-        queue_attached_pic(&ctx, &ic, &video_c, false);
+            Instant::now()
+        });
+        // Demuxers with their own connections (RTSP) have no I/O context
+        // to tell a lost one by: don't wait for it forever.
+        let gave_up = error != av::EAGAIN && since.elapsed() > READ_ERROR_TIMEOUT;
+        at_eof || gave_up || error == ff::AVERROR_EXIT
     }
 
-    ctx.vq.abort();
-    ctx.aq.abort();
-    ctx.sq.abort();
-    ctx.frames.abort();
-    ctx.abuf.abort();
-    for c in [video_c, audio_c, sub_c].into_iter().flatten() {
-        c.stop();
+    fn is_cover_art(&self, stream: usize) -> bool {
+        unsafe { (*self.ic.stream(stream)).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int != 0 }
     }
-}
 
-thread_local! {
-    static ATTACHED_SERIAL: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
-}
-
-/// Queues the cover art picture for decoding: once per serial (after each
-/// seek), or again with `again` (the picture shows at once even if paused).
-fn queue_attached_pic(ctx: &SessionCtx, ic: &FormatCtx, video_c: &Option<Component>, again: bool) {
-    let Some(c) = video_c else { return };
-    let st = ic.stream(c.stream);
-    unsafe {
-        if (*st).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int == 0 {
-            return;
-        }
+    /// Queues the cover art picture for decoding: once per serial (after each
+    /// seek), or again with `again` (the picture shows at once even if paused).
+    fn queue_cover_art(&mut self, again: bool) {
+        let ctx = &self.ctx;
         let serial = ctx.vq.serial();
-        if ATTACHED_SERIAL.with(|s| s.get()) == serial && !again {
+        let Some(stream) = self.comps.stream(TrackKind::Video).filter(|&i| self.is_cover_art(i)) else { return };
+        if self.cover_serial == serial && !again {
             return;
         }
-        ATTACHED_SERIAL.with(|s| s.set(serial));
-        let ap = Packet(ff::av_packet_clone(&(*st).attached_pic));
-        if !ap.0.is_null() {
+        self.cover_serial = serial;
+        let picture = Packet(unsafe { ff::av_packet_clone(&(*self.ic.stream(stream)).attached_pic) });
+        if !picture.0.is_null() {
             if again && ctx.paused() {
                 ctx.show_one.store(true, Ordering::Release);
             }
-            ctx.vq.put(ap);
+            ctx.vq.put(picture);
             ctx.vq.put_drain();
+        }
+    }
+
+    /// Back-pressure: whether every queue has enough. `cached`: see `cache_ahead`.
+    fn queues_full(&self, cached: f64) -> bool {
+        let ctx = &self.ctx;
+        let enough = |q: &PacketQueue, active: bool| !active || q.len() > MIN_FRAMES;
+        ctx.queued_bytes() > MAX_QUEUE_BYTES
+            || (enough(&ctx.vq, self.comps.video_plays(ctx))
+                && enough(&ctx.aq, self.comps.has(TrackKind::Audio))
+                && cached > self.read_ahead)
+    }
+
+    /// The queues of the tracks being played, and their time bases.
+    fn queues(&self) -> impl Iterator<Item = (&PacketQueue, f64)> {
+        let ctx = &self.ctx;
+        let audio = self.comps.stream(TrackKind::Audio).map(|i| (&*ctx.aq, i));
+        let video = self.comps.stream(TrackKind::Video).filter(|_| self.comps.video_plays(ctx)).map(|i| (&*ctx.vq, i));
+        audio.into_iter().chain(video).map(|(q, i)| (q, av::q2d(unsafe { (*self.ic.stream(i)).time_base })))
+    }
+
+    /// Seconds queued, of the stream with the least.
+    fn cache_ahead(&self) -> f64 {
+        self.queues().map(|(q, tb)| q.duration_ts() as f64 * tb).reduce(f64::min).unwrap_or(0.0)
+    }
+
+    /// How far the demuxer has read, for the seek bar: where the packets read
+    /// last end (the stream furthest behind counts; NaN while one has nothing
+    /// yet), or the whole duration once it reached the end. Unlike
+    /// `cache_ahead`, this doesn't drop each time a decoder takes packets off
+    /// a queue.
+    fn read_until(&self) -> f64 {
+        if self.ctx.eof.load(Ordering::Acquire) {
+            return self.ctx.duration.get();
+        }
+        let ends = self.queues().map(|(q, tb)| q.end_ts().map_or(f64::NAN, |e| e as f64 * tb));
+        let end = ends.reduce(|a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) });
+        end.unwrap_or(f64::NAN) - self.ctx.start_time.get()
+    }
+
+    fn report_cache(&self, cached: f64) {
+        let ctx = &self.ctx;
+        if ctx.is_current()
+            && let Some(mut st) = ctx.shared.state.try_lock()
+        {
+            st.cache_secs = cached;
+            st.cache_end = self.read_until();
+            self.comps.report_buffering(ctx, &mut st);
         }
     }
 }
@@ -868,64 +712,5 @@ unsafe fn has_video(ic: *mut ff::AVFormatContext) -> bool {
             (*(*st).codecpar).codec_type == ff::AVMediaType::AVMEDIA_TYPE_VIDEO
                 && (*st).disposition & ff::AV_DISPOSITION_ATTACHED_PIC as c_int == 0
         })
-    }
-}
-
-fn cache_ahead(ctx: &SessionCtx, ic: &FormatCtx, a: &Option<Component>, v: &Option<Component>) -> f64 {
-    let dur = |q: &super::sync::PacketQueue, c: &Option<Component>| -> f64 {
-        match c {
-            Some(c) => {
-                let tb = unsafe { (*ic.stream(c.stream)).time_base };
-                q.duration_ts() as f64 * av::q2d(tb)
-            }
-            None => f64::INFINITY,
-        }
-    };
-    let ad = dur(&ctx.aq, a);
-    let vd = if ctx.video_active.load(Ordering::Acquire) { dur(&ctx.vq, v) } else { f64::INFINITY };
-    let m = ad.min(vd);
-    if m.is_finite() { m } else { 0.0 }
-}
-
-/// How far the demuxer has read, for the seek bar: where the packets read
-/// last end (the stream furthest behind counts), or the whole duration once
-/// it reached the end. Unlike `cache_ahead`, this doesn't drop each time a
-/// decoder takes packets off a queue.
-fn read_until(ctx: &SessionCtx, ic: &FormatCtx, a: &Option<Component>, v: &Option<Component>) -> f64 {
-    if ctx.eof.load(Ordering::Acquire) {
-        return ctx.duration.get();
-    }
-    let end = |q: &super::sync::PacketQueue, c: &Option<Component>| -> Option<f64> {
-        let c = c.as_ref()?;
-        let tb = unsafe { (*ic.stream(c.stream)).time_base };
-        Some(q.end_ts().map_or(f64::NAN, |e| e as f64 * av::q2d(tb)))
-    };
-    let video = if ctx.video_active.load(Ordering::Acquire) { end(&ctx.vq, v) } else { None };
-    // NaN (a stream with nothing read yet) wins, so the bar waits for both.
-    let furthest = match (end(&ctx.aq, a), video) {
-        (Some(x), Some(y)) if x.is_nan() || y.is_nan() => f64::NAN,
-        (Some(x), Some(y)) => x.min(y),
-        (Some(x), None) | (None, Some(x)) => x,
-        (None, None) => f64::NAN,
-    };
-    furthest - ctx.start_time.get()
-}
-
-/// Playback has run out of data that is still to come. An audio track that
-/// ends before the video isn't that: pictures are still queued.
-pub(super) fn starved(ctx: &SessionCtx, has_audio: bool) -> bool {
-    let video_queued = ctx.video_active.load(Ordering::Acquire) && ctx.vq.len() > 0;
-    has_audio && ctx.aq.len() == 0 && ctx.abuf.is_empty() && !video_queued && !ctx.eof.load(Ordering::Acquire)
-}
-
-fn update_cache_state(ctx: &SessionCtx, cached: f64, read_until: f64, has_audio: bool) {
-    if ctx.is_current()
-        && let Some(mut st) = ctx.shared.state.try_lock()
-    {
-        st.cache_secs = cached;
-        st.cache_end = read_until;
-        let empty = starved(ctx, has_audio);
-        st.buffering = empty && !ctx.paused();
-        st.seeking = ctx.seeking.load(Ordering::Acquire);
     }
 }

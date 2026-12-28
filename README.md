@@ -30,7 +30,11 @@ one click away.
   with automatic fallback to software.
 - HDR10/HLG to SDR tone mapping, automatic deinterlacing, exact frame seeking,
   frame stepping, A-B loop, playback speed 0.25×–4× with pitch preserved.
-- Resumes files where you left off.
+- Resumes files and playlists where you left off (Preferences ▸ Playback).
+- Opens its window the way you left it: size, place on the screen, maximized or
+  fullscreen, also when it comes back from the system tray. (On Wayland the
+  place is up to the compositor: KWin 6.8 and others with
+  `xdg-session-management` remember it.)
 - Media keys and the desktop's player controls (MPRIS on Linux, the media
   overlay on Windows, Now Playing on macOS).
 - Opening files while MavPlayer is open can start a new window, or add to the

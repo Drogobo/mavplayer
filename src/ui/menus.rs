@@ -8,7 +8,7 @@
 //! people switch them while watching.
 
 use super::actions::*;
-use super::dialogs::Dialog;
+use super::dialogs::{Dialog, EffectsTab};
 use super::menu::MenuItem as M;
 use super::player::{ASPECTS, PlayerView, SPEEDS};
 use super::preferences::Page;
@@ -201,7 +201,7 @@ impl PlayerView {
                         let start = c.start;
                         let cur = pos >= c.start && pos < c.end;
                         let item = M::action(format!("{}  ({})", c.title, format_time(c.start)), move |this, _, _| {
-                            this.player.seek(start, false, true)
+                            this.player.seek_to(start)
                         })
                         .selected(cur);
                         if let Some(preview) = self.thumbnails.for_chapter(&st, &self.settings, c.start, c.end) {
@@ -285,12 +285,8 @@ impl PlayerView {
 
     fn track_items(&self, kind: TrackKind, with_off: bool) -> Vec<M> {
         let st = self.player.state();
-        let cur = match kind {
-            TrackKind::Audio => st.selected.audio,
-            // Hidden subtitles read as off.
-            TrackKind::Subtitle => st.selected.subtitle.filter(|_| self.subs_visible()),
-            TrackKind::Video => st.selected.video,
-        };
+        // Hidden subtitles read as off.
+        let cur = st.selected.get(kind).filter(|_| kind != TrackKind::Subtitle || self.subs_visible());
         let mut v: Vec<M> = Vec::new();
         if with_off {
             v.push(M::action("Off", move |this, _, cx| this.select_track(kind, None, cx)).selected(cur.is_none()));
@@ -312,8 +308,8 @@ impl PlayerView {
         let mut devices = vec![
             M::action("System Default", |this, _, cx| {
                 this.settings.audio_device = None;
-                this.apply_settings(cx);
                 this.reload_current(cx);
+                this.apply_settings(cx);
             })
             .selected(dev.is_none()),
         ];
@@ -325,8 +321,8 @@ impl PlayerView {
             devices.push(
                 M::action(d.clone(), move |this, _, cx| {
                     this.settings.audio_device = Some(name.clone());
-                    this.apply_settings(cx);
                     this.reload_current(cx);
+                    this.apply_settings(cx);
                 })
                 .selected(sel),
             );
@@ -375,12 +371,8 @@ impl PlayerView {
             })
             .collect();
         let rot = |label: &str, r: Rotation| {
-            M::action(label.to_string(), move |this, _, cx| {
-                let mut a = this.video_adjust.clone();
-                a.rotation = r;
-                this.set_video_adjust(a, cx)
-            })
-            .selected(adj.rotation == r)
+            M::action(label.to_string(), move |this, _, cx| this.adjust_video(|a| a.rotation = r, cx))
+                .selected(adj.rotation == r)
         };
         // Crop edges [left, top, right, bottom] (fractions) for a target aspect.
         fn crop_edges(target: f64, src: f64) -> [f32; 4] {
@@ -400,10 +392,8 @@ impl PlayerView {
                 _ => false,
             };
             M::action(label.to_string(), move |this, _, cx| {
-                let mut a = this.video_adjust.clone();
                 let src = this.player.with_state(|s| s.video.as_ref().map(|v| v.display_aspect)).unwrap_or(16.0 / 9.0);
-                a.crop = target.map(|t| crop_edges(t, src));
-                this.set_video_adjust(a, cx)
+                this.adjust_video(|a| a.crop = target.map(|t| crop_edges(t, src)), cx)
             })
             .selected(sel)
         };
@@ -441,23 +431,17 @@ impl PlayerView {
                     rot("270°", Rotation::R270),
                 ],
             ),
-            M::action("Flip Horizontally", |this, _, cx| {
-                let mut a = this.video_adjust.clone();
-                a.hflip = !a.hflip;
-                this.set_video_adjust(a, cx)
-            })
-            .checked(adj.hflip),
-            M::action("Flip Vertically", |this, _, cx| {
-                let mut a = this.video_adjust.clone();
-                a.vflip = !a.vflip;
-                this.set_video_adjust(a, cx)
-            })
-            .checked(adj.vflip),
+            M::action("Flip Horizontally", |this, _, cx| this.adjust_video(|a| a.hflip = !a.hflip, cx))
+                .checked(adj.hflip),
+            M::action("Flip Vertically", |this, _, cx| this.adjust_video(|a| a.vflip = !a.vflip, cx))
+                .checked(adj.vflip),
             M::Separator,
             M::submenu("Upscaling", self.upscaling_items()),
             M::Separator,
             act("Take Screenshot", Screenshot).icon(Icon::Screenshot).enabled(self.player.has_frame()),
-            M::action("Picture Adjustments…", |this, w, cx| this.show_dialog(Dialog::Effects(2), w, cx)),
+            M::action("Picture Adjustments…", |this, w, cx| {
+                this.show_dialog(Dialog::Effects(EffectsTab::Picture), w, cx)
+            }),
         ]
     }
 

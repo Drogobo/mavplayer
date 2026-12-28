@@ -1,11 +1,12 @@
 //! The presenter thread: shows each decoded frame at the right moment
 //! relative to the master clock, converting it to BGRA just in time.
 
+use super::SessionCtx;
 use super::av::{self, Frame, ff};
+use super::decoder::cuda_algo;
 use super::filters::Graph;
-use super::sync::{VideoFrame, now};
+use super::sync::{Steady, VideoFrame, now};
 use super::types::*;
-use super::{SeekRequest, SessionCtx};
 use std::os::raw::{c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
@@ -80,10 +81,7 @@ impl GpuConvert {
         // is and interpolates the chroma (swscale's fast path repeats it).
         let algo = match quality {
             _ if (dw as i32, dh as i32) == (r.width, r.height) => "bilinear",
-            ScaleQuality::Nearest => "nearest",
-            ScaleQuality::Linear => "bilinear",
-            ScaleQuality::Good => "bicubic",
-            ScaleQuality::Best => "lanczos",
+            q => cuda_algo(q),
         };
         let key = GpuConvertKey {
             frames: unsafe { (*r.hw_frames_ctx).data } as usize,
@@ -104,7 +102,7 @@ impl GpuConvert {
                 Ok(g) => self.graph = Some((key, g)),
                 Err(e) => {
                     log::debug!("video: converting on the GPU unavailable, downloading pictures instead: {e:#}");
-                    crate::engine::present::GPU_CONVERT_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    GPU_CONVERT_BROKEN.store(true, Ordering::Relaxed);
                     return None;
                 }
             }
@@ -645,12 +643,19 @@ impl Stats {
     }
 }
 
+/// A picture converted ahead of time.
 struct Prepared {
-    serial: i32,
     pts: f64,
+    serial: i32,
     /// What it was converted for: a resize or a quality change redoes it.
     look: Look,
     image: PresentedFrame,
+}
+
+impl Prepared {
+    fn is_for(&self, vf: &VideoFrame, look: Look) -> bool {
+        self.serial == vf.serial && self.pts.to_bits() == vf.pts.to_bits() && self.look == look
+    }
 }
 
 /// The window size pictures are made for, which follows the window's in steps
@@ -702,233 +707,261 @@ impl FitSize {
     }
 }
 
-/// Output size request, scaling filters (downscaling, and the one enlarging
-/// is done with here, if any) a picture was converted with, and whether the
-/// window was out of sight (nothing converted at all).
-type Look = ((u32, u32), (ScaleQuality, Option<ScaleQuality>), bool);
-
-fn current_look(ctx: &SessionCtx, fit: &mut FitSize) -> Look {
-    let target = ctx.controls.target_size();
-    let hidden = ctx.controls.video_hidden.load(Ordering::Relaxed);
-    let cfg = ctx.controls.config.lock();
-    let size = fit.get(target, ctx.controls.room_for(target));
-    (size, (cfg.scale_quality, cfg.upscaler.presenter_filter()), hidden)
+/// How pictures are converted for the screen.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    /// The window size to fit them to.
+    size: (u32, u32),
+    /// The filter to make them smaller with.
+    quality: ScaleQuality,
+    /// The filter to enlarge them with, if the GPU drawing them doesn't.
+    enlarge: Option<ScaleQuality>,
+    /// The window is out of sight: nothing is converted at all.
+    hidden: bool,
 }
 
 /// Time left until the next picture that makes it worth redoing the one on
 /// screen for a window that grew.
 const RESHOW_MARGIN: f64 = 0.008;
 
-/// Shows the picture on screen again, made for `look`.
-fn reshow(ctx: &SessionCtx, conv: &mut Converter, look: Look, serial: i32, stats: &mut Stats) {
-    let last = ctx.last_frame.lock().as_ref().and_then(|l| l.frame.clone_ref().map(|f| (f, l.sar, l.source)));
-    let Some((frame, sar, source)) = last else { return };
-    let vf = VideoFrame { frame, pts: 0.0, duration: 0.0, serial, sar, source, fitted: None };
-    if let Some(image) = prepare(ctx, conv, &vf, look, stats)
-        && ctx.is_current()
-    {
-        *ctx.shared.frame_slot.lock() = Some(image);
-        ctx.wake();
+/// How long the window must keep its new size before a picture is decoded
+/// again for it.
+const REFRESH_SETTLE: Duration = Duration::from_millis(300);
+
+/// Decides when the picture on screen should be decoded again for a new look:
+/// once that has settled, and once for each.
+struct Refresh {
+    look: Steady<Option<Look>>,
+    done: Option<Look>,
+}
+
+impl Refresh {
+    fn new() -> Self {
+        Self { look: Steady::new(None), done: None }
+    }
+
+    /// `look` is what pictures should look like now, and `stale` whether the
+    /// one on screen can't be made to from what was decoded.
+    fn due(&mut self, look: Look, stale: impl FnOnce() -> bool) -> bool {
+        let settled = self.look.see(Some(look)) >= REFRESH_SETTLE;
+        let due = settled && !look.hidden && self.done != Some(look) && stale();
+        if due {
+            self.done = Some(look);
+        }
+        due
     }
 }
 
-/// How long a paused window must keep its new size before a picture resized
-/// on the GPU for the old size is decoded again for it.
-const REFRESH_SETTLE: Duration = Duration::from_millis(300);
+/// When a picture shows and for how long.
+#[derive(Clone, Copy)]
+struct Timing {
+    pts: f64,
+    duration: f64,
+    serial: i32,
+}
+
+impl Timing {
+    fn of(vf: &VideoFrame) -> Self {
+        Self { pts: vf.pts, duration: vf.duration, serial: vf.serial }
+    }
+
+    /// Seconds until the picture after it: its own duration if the time
+    /// stamps make no sense.
+    fn until(&self, next: &Timing) -> f64 {
+        let d = next.pts - self.pts;
+        if d.is_finite() && d > 0.0 && d <= MAX_FRAME_DURATION { d } else { self.duration }
+    }
+}
 
 pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
-    let mut conv = Converter::new();
-    let mut frame_timer = now();
-    let mut last: Option<(f64, f64, i32)> = None; // (pts, duration, serial)
-    let mut prepared: Option<Prepared> = None;
-    let mut dropped: u64 = 0;
-    let mut stats = Stats::new();
-    // The look of the picture on screen.
-    let mut shown_look: Option<Look> = None;
-    let mut fit = FitSize::new(ctx.controls.target_size());
-    // The look last seen while paused and since when, and the look a paused
-    // picture was last decoded again for.
-    let mut paused_look: (Option<Look>, std::time::Instant) = (None, std::time::Instant::now());
-    let mut refreshed: Option<Look> = None;
-    // Cover art: the look last seen since the picture was shown and since
-    // when, and the look it was last decoded again for.
-    let mut cover_look: (Option<Look>, std::time::Instant) = (None, std::time::Instant::now());
-    let mut cover_redone: Option<Look> = None;
+    let mut presenter = Presenter::new(ctx);
+    while presenter.ctx.alive() && !stop.load(Ordering::Acquire) {
+        presenter.step();
+    }
+}
 
-    while ctx.alive() && !stop.load(Ordering::Acquire) {
-        stats.report(&ctx);
-        if conv.release_gpu_if_idle(GPU_IDLE) {
+struct Presenter {
+    ctx: Arc<SessionCtx>,
+    conv: Converter,
+    fit: FitSize,
+    /// When the picture on screen was due ([`now`] time).
+    frame_timer: f64,
+    /// The last picture taken off the queue.
+    last: Option<Timing>,
+    /// The next picture.
+    prepared: Option<Prepared>,
+    /// The look of the picture on screen.
+    shown_look: Option<Look>,
+    paused_refresh: Refresh,
+    cover_refresh: Refresh,
+    dropped: u64,
+    stats: Stats,
+}
+
+impl Presenter {
+    fn new(ctx: Arc<SessionCtx>) -> Self {
+        Self {
+            conv: Converter::new(),
+            fit: FitSize::new(ctx.controls.target_size.get()),
+            frame_timer: now(),
+            last: None,
+            prepared: None,
+            shown_look: None,
+            paused_refresh: Refresh::new(),
+            cover_refresh: Refresh::new(),
+            dropped: 0,
+            stats: Stats::new(),
+            ctx,
+        }
+    }
+
+    /// How pictures should look now.
+    fn look(&mut self) -> Look {
+        let c = &self.ctx.controls;
+        let window = c.target_size.get();
+        let size = self.fit.get(window, c.room_for(window));
+        let hidden = c.video_hidden.load(Ordering::Relaxed);
+        c.config.with(|cfg| Look { size, quality: cfg.scale_quality, enlarge: cfg.upscaler.presenter_filter(), hidden })
+    }
+
+    /// Shows the next picture if it is due, or waits a little.
+    fn step(&mut self) {
+        let ctx = self.ctx.clone();
+        self.stats.report(&ctx);
+        if self.conv.release_gpu_if_idle(GPU_IDLE) {
             let_go_of_gpu(&ctx);
         }
         let paused = ctx.paused();
         let step = ctx.step.load(Ordering::Acquire);
         let show_one = ctx.show_one.load(Ordering::Acquire);
         let serial = ctx.vq.serial();
-
-        // Discard frames from before the latest seek.
-        let head = ctx.frames.with_front(|a, b| a.map(|a| (a.pts, a.duration, a.serial, b.map(|b| (b.pts, b.serial)))));
-        let Some((pts, dur, fserial, next)) = head else {
-            // Cover art on screen for another window size or other scaling:
-            // once that settles, have it decoded (and upscaled) again.
-            if ctx.cover_art.load(Ordering::Acquire) && !ctx.is_standby() && shown_look.is_some() {
-                let look = current_look(&ctx, &mut fit);
-                if cover_look.0 != Some(look) {
-                    cover_look = (Some(look), std::time::Instant::now());
-                }
-                if Some(look) != shown_look
-                    && !look.2
-                    && cover_redone != Some(look)
-                    && cover_look.1.elapsed() >= REFRESH_SETTLE
-                {
-                    cover_redone = Some(look);
-                    log::debug!("video: decoding the cover art again for a {}x{} window", look.0.0, look.0.1);
-                    ctx.redo_cover();
-                }
-            }
+        let (head, next) = ctx.frames.with_front(|a, b| (a.map(Timing::of), b.map(Timing::of)));
+        let Some(head) = head else {
+            self.refresh_cover();
             // A new picture ends the wait; the rest can take a moment. (Music
             // with cover art spends the whole track here.)
             ctx.frames.wait(Duration::from_millis(50));
-            continue;
+            return;
         };
-        if fserial != serial {
+        // Discard frames from before the latest seek.
+        if head.serial != serial {
             ctx.frames.pop();
-            continue;
+            return;
         }
 
         // Preloaded next item: have the first picture ready for the switch.
         if ctx.is_standby() {
-            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
-            std::thread::sleep(Duration::from_millis(5));
-            frame_timer = now();
-            continue;
+            self.prepare_next(serial);
+            ctx.frames.idle(Duration::from_millis(50), || !ctx.is_standby());
+            self.frame_timer = now();
+            return;
         }
 
         // While paused, or while the audio device is still opening, show the
         // first picture straight away but hold the rest (so a file opened
         // paused isn't black, and audio and video start together).
-        let shown_this_serial = last.map(|l| l.2) == Some(fserial);
-        let audio_pending = ctx.audio_pending();
-        let hold = (paused || audio_pending) && shown_this_serial;
-        if hold && !step && !show_one {
-            // The window was resized (or the scaling changed) while paused:
-            // redo the picture on screen rather than leave it stretched.
-            let look = current_look(&ctx, &mut fit);
-            if shown_look.is_some_and(|l| l != look) && !look.2 {
-                shown_look = Some(look);
-                reshow(&ctx, &mut conv, look, serial, &mut stats);
-            }
-            // The picture was resized on the GPU for the old window size:
-            // what's on screen now is that one rescaled. Once the window
-            // settles, decode it again for the new size (as a paused filter
-            // change does, with a precise seek to the same position).
-            if paused_look.0 != Some(look) {
-                paused_look = (Some(look), std::time::Instant::now());
-            }
-            if paused
-                && !look.2
-                && refreshed != Some(look)
-                && paused_look.1.elapsed() >= REFRESH_SETTLE
-                && ctx.last_frame.lock().as_ref().is_some_and(|l| l.stale_for(look.0))
-            {
-                refreshed = Some(look);
-                log::debug!("video: redoing the paused picture for a {}x{} window", look.0.0, look.0.1);
-                ctx.request_seek(SeekRequest {
-                    target: ctx.position(),
-                    relative: false,
-                    precise: true,
-                    direction: 0,
-                    origin: 0.0,
-                });
-            }
-            // Keep the next picture converted so un-pausing is instant.
-            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
-            if paused {
-                // Unpausing, stepping and seeking all kick the queue.
-                ctx.frames.idle(Duration::from_millis(50), || {
-                    !ctx.paused()
-                        || ctx.step.load(Ordering::Acquire)
-                        || ctx.show_one.load(Ordering::Acquire)
-                        || ctx.vq.serial() != serial
-                });
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            frame_timer = now();
-            continue;
+        let first = self.last.is_none_or(|l| l.serial != serial);
+        let held = paused || ctx.audio_pending();
+        if held && !first && !step && !show_one {
+            self.hold(serial, paused);
+            self.frame_timer = now();
+            return;
+        }
+        if first {
+            self.frame_timer = now();
         }
 
-        if last.map(|l| l.2) != Some(fserial) {
-            frame_timer = now();
+        let instant = step || show_one || held;
+        if !instant && !self.due(&head) {
+            return;
         }
+        if !instant && self.late_for(&head, next.as_ref()) {
+            self.drop_picture();
+            return;
+        }
+        self.prepare_next(serial);
+        // (Set while the picture is still queued: with an empty queue, this
+        // tells whether everything has been shown.)
+        let lasts = if head.duration <= MAX_FRAME_DURATION { head.duration / self.speed() } else { 0.0 };
+        ctx.shown_until.set(now() + lasts);
+        self.show_next(step);
+        if step {
+            ctx.step.store(false, Ordering::Release);
+        }
+        if show_one {
+            ctx.show_one.store(false, Ordering::Release);
+        }
+    }
 
-        let speed = ctx.controls.speed().max(0.01);
-        let last_duration = match last {
-            Some((lp, ld, ls)) if ls == fserial => {
-                let d = pts - lp;
-                if !d.is_finite() || d <= 0.0 || d > MAX_FRAME_DURATION { ld } else { d }
-            }
-            _ => 0.0,
-        } / speed;
-
-        let instant = step || show_one || ((paused || audio_pending) && !shown_this_serial);
-        let delay = if instant { 0.0 } else { target_delay(&ctx, last_duration) };
+    /// Whether it is time to show `head`. If not, waits a little.
+    fn due(&mut self, head: &Timing) -> bool {
+        let last_duration = self.last.filter(|l| l.serial == head.serial).map_or(0.0, |l| l.until(head));
+        let delay = target_delay(&self.ctx, last_duration / self.speed());
         let t = now();
-        if !instant && t < frame_timer + delay {
-            // The window outgrew the picture on screen (maximized, say):
-            // don't leave it blown up until the next one is due.
-            let look = current_look(&ctx, &mut fit);
-            if shown_look.is_some_and(|l| look.0.0 > l.0.0 || look.0.1 > l.0.1)
-                && !look.2
-                && frame_timer + delay - t > RESHOW_MARGIN
-            {
-                shown_look = Some(look);
-                reshow(&ctx, &mut conv, look, serial, &mut stats);
+        let left = self.frame_timer + delay - t;
+        if left <= 0.0 {
+            self.frame_timer += delay;
+            if delay > 0.0 && t - self.frame_timer > SYNC_THRESHOLD_MAX {
+                self.frame_timer = t;
             }
-            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
-            let wait = (frame_timer + delay - now()).clamp(0.0, 0.01);
-            if wait > 0.0005 {
-                std::thread::sleep(Duration::from_secs_f64(wait));
-            }
-            continue;
+            return true;
         }
-        frame_timer += delay;
-        if delay > 0.0 && t - frame_timer > SYNC_THRESHOLD_MAX {
-            frame_timer = t;
-        }
-
-        // Drop the frame if we're already late for the next one.
-        if !instant
-            && ctx.audio_is_master()
-            && let Some((npts, nserial)) = next
-            && nserial == fserial
+        // The window outgrew the picture on screen (maximized, say): don't
+        // leave it blown up until the next one is due.
+        let look = self.look();
+        if self.shown_look.is_some_and(|l| look.size.0 > l.size.0 || look.size.1 > l.size.1)
+            && !look.hidden
+            && left > RESHOW_MARGIN
         {
-            let d = npts - pts;
-            let dd = if d.is_finite() && d > 0.0 && d < MAX_FRAME_DURATION { d } else { dur } / speed;
-            if t > frame_timer + dd {
-                if let Some(vf) = ctx.frames.pop() {
-                    last = Some((vf.pts, vf.duration, vf.serial));
-                }
-                prepared = None;
-                dropped += 1;
-                stats.dropped += 1;
-                if let Some(mut st) = ctx.shared.state.try_lock()
-                    && ctx.is_current()
-                {
-                    st.dropped_frames = dropped;
-                }
-                continue;
-            }
+            self.reshow(look);
         }
+        self.prepare_next(head.serial);
+        let wait = (self.frame_timer + delay - now()).clamp(0.0, 0.01);
+        if wait > 0.0005 {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        }
+        false
+    }
 
-        ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
-        let Some(vf) = ctx.frames.pop() else { continue };
-        let look = current_look(&ctx, &mut fit);
-        let image = match prepared.take() {
+    fn speed(&self) -> f64 {
+        self.ctx.controls.speed().max(0.01)
+    }
+
+    /// Whether the picture after `head`, which is due, is overdue as well.
+    fn late_for(&self, head: &Timing, next: Option<&Timing>) -> bool {
+        let Some(next) = next.filter(|n| n.serial == head.serial) else { return false };
+        self.ctx.audio_is_master() && now() > self.frame_timer + head.until(next) / self.speed()
+    }
+
+    fn drop_picture(&mut self) {
+        if let Some(vf) = self.ctx.frames.pop() {
+            self.last = Some(Timing::of(&vf));
+        }
+        self.prepared = None;
+        self.dropped += 1;
+        self.stats.dropped += 1;
+        if let Some(mut st) = self.ctx.shared.state.try_lock()
+            && self.ctx.is_current()
+        {
+            st.dropped_frames = self.dropped;
+        }
+    }
+
+    /// Takes the next picture off the queue and shows it. `step`: for frame
+    /// stepping.
+    fn show_next(&mut self, step: bool) {
+        let ctx = self.ctx.clone();
+        let Some(vf) = ctx.frames.pop() else { return };
+        let look = self.look();
+        let image = match self.prepared.take() {
             // Out of sight: keep time, skip the conversion.
-            _ if look.2 => None,
-            Some(p) if p.serial == vf.serial && p.pts.to_bits() == vf.pts.to_bits() && p.look == look => Some(p.image),
-            _ => prepare(&ctx, &mut conv, &vf, look, &mut stats),
+            _ if look.hidden => None,
+            Some(p) if p.is_for(&vf, look) => Some(p.image),
+            _ => self.convert(&vf, look),
         };
+        if ctx.seeks.landed(vf.serial) {
+            ctx.wake_demuxer(); // for the next one
+        }
         if vf.pts.is_finite() {
             ctx.vclk.set(vf.pts, vf.serial);
             ctx.shown_pts.set(vf.pts);
@@ -938,36 +971,142 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
                 ctx.aclk.set(vf.pts, ctx.aq.serial());
             }
         }
-        last = Some((vf.pts, vf.duration, vf.serial));
-        if image.is_some() || look.2 {
-            stats.shown += 1;
-            shown_look = Some(look);
-            if let Some(image) = image
-                && ctx.is_current()
-            {
-                *ctx.shared.frame_slot.lock() = Some(image);
-            }
-            *ctx.last_frame.lock() =
-                Some(LastFrame { frame: vf.frame, sar: vf.sar, source: vf.source, fitted: vf.fitted });
-            if ctx.seeking.swap(false, Ordering::AcqRel) {
-                ctx.update_state(|st| st.seeking = false);
-            }
-            ctx.wake();
+        self.last = Some(Timing::of(&vf));
+        if image.is_none() && !look.hidden {
+            return; // the conversion failed
         }
-        if step {
-            ctx.step.store(false, Ordering::Release);
+        self.stats.shown += 1;
+        self.shown_look = Some(look);
+        if let Some(image) = image
+            && ctx.is_current()
+        {
+            *ctx.shared.frame_slot.lock() = Some(image);
         }
-        if show_one {
-            ctx.show_one.store(false, Ordering::Release);
+        *ctx.last_frame.lock() = Some(vf);
+        ctx.wake();
+    }
+
+    /// Keeps the picture on screen while paused (or until the audio device
+    /// is open), and waits a little.
+    fn hold(&mut self, serial: i32, paused: bool) {
+        let ctx = self.ctx.clone();
+        // The window was resized (or the scaling changed) while paused: redo
+        // the picture on screen rather than leave it stretched.
+        let look = self.look();
+        if self.shown_look.is_some_and(|l| l != look) && !look.hidden {
+            self.reshow(look);
+        }
+        // If it was resized on the GPU for the old window size, what's on
+        // screen now is that one rescaled. Once the window settles, decode it
+        // again for the new size (as a paused filter change does).
+        let stale = || paused && ctx.last_frame.lock().as_ref().is_some_and(|l| stale_for(l, look.size));
+        if self.paused_refresh.due(look, stale) {
+            log::debug!("video: redoing the paused picture for a {}x{} window", look.size.0, look.size.1);
+            ctx.seek_here();
+        }
+        // Keep the next picture converted so un-pausing is instant.
+        self.prepare_next(serial);
+        if paused {
+            // Unpausing, stepping and seeking all kick the queue.
+            ctx.frames.idle(Duration::from_millis(50), || {
+                !ctx.paused()
+                    || ctx.step.load(Ordering::Acquire)
+                    || ctx.show_one.load(Ordering::Acquire)
+                    || ctx.vq.serial() != serial
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// Cover art on screen for another window size or other scaling: once
+    /// that settles, has it decoded (and upscaled) again.
+    fn refresh_cover(&mut self) {
+        if !self.ctx.cover_art.load(Ordering::Acquire) || self.ctx.is_standby() || self.shown_look.is_none() {
+            return;
+        }
+        let look = self.look();
+        if self.cover_refresh.due(look, || self.shown_look != Some(look)) {
+            log::debug!("video: decoding the cover art again for a {}x{} window", look.size.0, look.size.1);
+            self.ctx.redo_cover();
+        }
+    }
+
+    /// Shows the picture on screen again, made for `look`.
+    fn reshow(&mut self, look: Look) {
+        self.shown_look = Some(look);
+        let last = self.ctx.last_frame.lock().as_ref().and_then(VideoFrame::clone_ref);
+        if let Some(vf) = last
+            && let Some(image) = self.convert(&vf, look)
+            && self.ctx.is_current()
+        {
+            *self.ctx.shared.frame_slot.lock() = Some(image);
+            self.ctx.wake();
+        }
+    }
+
+    /// Converts the picture at the head of the queue ahead of time.
+    fn prepare_next(&mut self, serial: i32) {
+        let look = self.look();
+        if look.hidden {
+            return;
+        }
+        // Convert outside the queue lock: take a reference to the picture.
+        let prepared = self.prepared.as_ref();
+        let vf = self.ctx.frames.with_front(|head, _| {
+            head.filter(|vf| vf.serial == serial && !prepared.is_some_and(|p| p.is_for(vf, look)))?.clone_ref()
+        });
+        if let Some(vf) = vf
+            && let Some(image) = self.convert(&vf, look)
+        {
+            self.prepared = Some(Prepared { pts: vf.pts, serial, look, image });
+        }
+    }
+
+    fn convert(&mut self, vf: &VideoFrame, look: Look) -> Option<PresentedFrame> {
+        let (w, h) = (vf.frame.width(), vf.frame.height());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        // The GPU enlarges with bilinear filtering when it draws the picture,
+        // which would blur away nearest neighbour's hard edges and is softer
+        // than bicubic: those enlarge here instead. (Shader upscalers already
+        // made the picture display-sized.)
+        let (dw, dh) = output_size(w, h, vf.sar, look.size, look.enlarge.is_some());
+        let enlarging = dw > w as u32 || dh > h as u32;
+        let quality = look.enlarge.filter(|_| enlarging).unwrap_or(look.quality);
+        let t0 = std::time::Instant::now();
+        let bgra = self.conv.convert(&vf.frame, dw, dh, PRESENT_PAD, quality);
+        self.stats.converted += 1;
+        self.stats.convert_time += t0.elapsed();
+        self.stats.size = (dw, dh);
+        let Some(bgra) = bgra else {
+            log::debug!("video: converting a {w}x{h} frame to {dw}x{dh} failed");
+            return None;
+        };
+        // Bitmap subtitles are positioned on the picture as decoded.
+        let (cw, ch) = vf.source.map_or((w, h), |(sw, sh, _)| (sw, sh));
+        self.ctx.sub_canvas.set((cw as u32, ch as u32));
+        Some(PresentedFrame { width: dw, height: dh, pad: PRESENT_PAD, bgra })
+    }
+}
+
+/// Whether the picture on screen has to be decoded again for a window of
+/// `target`: filters fitted it to another size, or it was resized on the GPU
+/// to less than the window shows.
+fn stale_for(shown: &VideoFrame, target: (u32, u32)) -> bool {
+    shown.fitted.is_some_and(|size| size != target)
+        || shown.source.is_some_and(|(w, h, sar)| {
+            let (w, h) = gpu_size(w, h, sar, target);
+            w > shown.frame.width() || h > shown.frame.height()
+        })
 }
 
 /// How long the presenter goes without converting a picture on the GPU
 /// before it lets go of it: paused, or at the end of a file. The picture on
 /// screen, the last frame and the pinned buffers would otherwise keep the
 /// CUDA device (about 100 MB of video memory and 40 MB of RAM) open after
-/// the decoder has closed (`decoder::release_idle_hw`).
+/// the decoder has closed (`gpu_device::release_idle`).
 const GPU_IDLE: Duration = Duration::from_secs(10);
 
 fn let_go_of_gpu(ctx: &SessionCtx) {
@@ -996,75 +1135,6 @@ fn let_go_of_gpu(ctx: &SessionCtx) {
     crate::mem::unpin_all();
 }
 
-fn ensure_prepared(
-    ctx: &SessionCtx,
-    conv: &mut Converter,
-    fit: &mut FitSize,
-    prepared: &mut Option<Prepared>,
-    serial: i32,
-    stats: &mut Stats,
-) {
-    let head = ctx.frames.with_front(|a, _| a.map(|a| (a.pts, a.serial)));
-    let Some((pts, s)) = head else { return };
-    if s != serial {
-        return;
-    }
-    let look = current_look(ctx, fit);
-    if look.2 {
-        return;
-    }
-    if prepared.as_ref().is_some_and(|p| p.serial == s && p.pts.to_bits() == pts.to_bits() && p.look == look) {
-        return;
-    }
-    // Convert outside the queue lock: clone a reference to the head frame.
-    let fr = ctx
-        .frames
-        .with_front(|a, _| a.and_then(|a| a.frame.clone_ref().map(|f| (f, a.sar, a.pts, a.serial, a.source))));
-    if let Some((f, sar, pts, serial, source)) = fr {
-        let vf = VideoFrame { frame: f, pts, duration: 0.0, serial, sar, source, fitted: None };
-        if let Some(image) = prepare(ctx, conv, &vf, look, stats) {
-            *prepared = Some(Prepared { serial, pts, look, image });
-        }
-    }
-}
-
-fn prepare(
-    ctx: &SessionCtx,
-    conv: &mut Converter,
-    vf: &VideoFrame,
-    look: Look,
-    stats: &mut Stats,
-) -> Option<PresentedFrame> {
-    let (w, h) = (vf.frame.width(), vf.frame.height());
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let (target, (quality, up), _) = look;
-    // The GPU enlarges with bilinear filtering when it draws the picture,
-    // which would blur away nearest neighbour's hard edges and is softer
-    // than bicubic: those enlarge here instead. (Shader upscalers already
-    // made the picture display-sized.)
-    let (dw, dh) = output_size(w, h, vf.sar, target, up.is_some());
-    let enlarging = dw > w as u32 || dh > h as u32;
-    let quality = match up {
-        Some(q) if enlarging => q,
-        _ => quality,
-    };
-    let t0 = std::time::Instant::now();
-    let bgra = conv.convert(&vf.frame, dw, dh, PRESENT_PAD, quality);
-    stats.converted += 1;
-    stats.convert_time += t0.elapsed();
-    stats.size = (dw, dh);
-    let Some(bgra) = bgra else {
-        log::debug!("video: converting a {w}x{h} frame to {dw}x{dh} failed");
-        return None;
-    };
-    // Bitmap subtitles are positioned on the picture as decoded.
-    let (cw, ch) = vf.source.map_or((w, h), |(sw, sh, _)| (sw, sh));
-    ctx.sub_canvas.store(((cw as u64) << 32) | ch as u64, Ordering::Relaxed);
-    Some(PresentedFrame { width: dw, height: dh, pad: PRESENT_PAD, bgra })
-}
-
 /// ffplay's `compute_target_delay`: stretch or shrink the wait so the video
 /// clock converges on the master (audio) clock.
 fn target_delay(ctx: &SessionCtx, delay: f64) -> f64 {
@@ -1085,29 +1155,6 @@ fn target_delay(ctx: &SessionCtx, delay: f64) -> f64 {
         2.0 * delay
     } else {
         delay
-    }
-}
-
-/// The picture on screen, as the presenter last showed it.
-pub struct LastFrame {
-    pub frame: Frame,
-    pub sar: f64,
-    /// See [`VideoFrame::source`].
-    pub source: Option<(i32, i32, f64)>,
-    /// See [`VideoFrame::fitted`].
-    pub fitted: Option<(u32, u32)>,
-}
-
-impl LastFrame {
-    /// Whether this has to be decoded again for a window of `target`: filters
-    /// fitted it to another size, or it was resized on the GPU to less than
-    /// the window shows.
-    fn stale_for(&self, target: (u32, u32)) -> bool {
-        self.fitted.is_some_and(|size| size != target)
-            || self.source.is_some_and(|(w, h, sar)| {
-                let (w, h) = gpu_size(w, h, sar, target);
-                w > self.frame.width() || h > self.frame.height()
-            })
     }
 }
 

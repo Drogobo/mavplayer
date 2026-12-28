@@ -1,20 +1,22 @@
-//! Cache availability for visible playlist rows, independent of preview decoding.
+//! What the caches have for the playlist's rows: badges, and the waveforms
+//! drawn in music rows.
+use super::worker::{Reader, Waker};
 use crate::engine::{
     MediaSource,
     thumbnails::{ThumbnailSpec, cache, sample_count},
     waveform,
 };
 use crate::playlist::PlaylistItem;
-use crate::settings::Settings;
+use crate::settings::cache_dir;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        mpsc::{Receiver, TryRecvError},
-    },
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+
+/// How often everything on screen is looked up again.
+const REFRESH: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Entry {
@@ -22,21 +24,20 @@ pub(super) struct Entry {
     path: PathBuf,
     video: Option<ThumbnailSpec>,
     audio: Option<usize>,
-    directory: PathBuf,
 }
 impl Entry {
-    pub(super) fn new(item: &PlaylistItem, settings: &Settings) -> Option<Self> {
+    pub(super) fn new(item: &PlaylistItem) -> Option<Self> {
         let MediaSource::File(path) = &item.source else {
             return None;
         };
         let video = item
             .video_stream
             .zip(item.duration.filter(|d| d.is_finite() && *d > 0.0))
-            .map(|(stream, duration)| ThumbnailSpec { stream, count: sample_count(duration), width: 240, height: 135 });
+            .map(|(stream, duration)| ThumbnailSpec::preview(stream, sample_count(duration)));
         if video.is_none() && item.audio_stream.is_none() {
             return None;
         }
-        Some(Self { id: item.id, path: path.clone(), video, audio: item.audio_stream, directory: settings.cache_dir() })
+        Some(Self { id: item.id, path: path.clone(), video, audio: item.audio_stream })
     }
 }
 
@@ -45,100 +46,97 @@ pub(super) struct Availability {
     pub video: bool,
     pub audio: bool,
 }
-type Results = Vec<(Entry, Availability, Option<Arc<waveform::Peaks>>)>;
-#[derive(Default)]
-pub(super) struct CacheBadges {
-    visible: Vec<Entry>,
-    values: HashMap<u64, (Entry, Availability)>,
-    waveforms: HashMap<u64, (Entry, Arc<waveform::Peaks>)>,
-    worker: Option<Receiver<Results>>,
-    last: Option<Instant>,
-    dirty: bool,
+/// What was found for an entry.
+type Found = (Availability, Option<Arc<waveform::Peaks>>);
+
+struct Known {
+    entry: Entry,
+    /// The round it was looked up in.
+    round: u64,
+    availability: Availability,
+    peaks: Option<Arc<waveform::Peaks>>,
 }
+
+pub(super) struct CacheBadges {
+    /// The rows on screen and near it, most wanted first.
+    rows: Vec<Entry>,
+    /// By item ID, so that they outlast scrolling and reordering.
+    known: HashMap<u64, Known>,
+    /// Counts the times everything on screen had to be looked up again.
+    round: u64,
+    /// When the last round started (`None`: a new one is due, the cache
+    /// changed).
+    refreshed: Option<Instant>,
+    reader: Reader<(Entry, u64), Found>,
+}
+
 impl CacheBadges {
-    pub(super) fn retain_visible(&mut self, entries: Vec<Entry>) {
-        if entries != self.visible {
-            self.visible = entries;
-            // Entries are keyed by stable playlist item IDs, not row indices.
-            // Retain cached statuses across rearrangement/scrolling.
-            self.dirty = true;
-            // Bound memory while preserving statuses across ordinary reordering.
-            if self.values.len() > 512 {
-                self.values.retain(|_, (entry, _)| self.visible.contains(entry));
-                self.waveforms.retain(|_, (entry, _)| self.visible.contains(entry));
-            }
+    pub(super) fn new(waker: Waker) -> Self {
+        Self { rows: Vec::new(), known: HashMap::new(), round: 0, refreshed: None, reader: Reader::new(waker) }
+    }
+
+    /// The rows on screen, then those near it.
+    pub(super) fn set_rows(&mut self, rows: Vec<Entry>) {
+        self.rows = rows;
+        if self.known.len() > 512 {
+            self.known.retain(|_, known| self.rows.contains(&known.entry));
         }
     }
+
+    fn known(&self, entry: &Entry) -> Option<&Known> {
+        self.known.get(&entry.id).filter(|known| known.entry == *entry)
+    }
+
     pub(super) fn get(&self, entry: &Entry) -> Availability {
-        self.values
-            .get(&entry.id)
-            .filter(|(key, _)| key == entry)
-            .map_or_else(Availability::default, |(_, value)| *value)
+        self.known(entry).map(|known| known.availability).unwrap_or_default()
     }
+
     pub(super) fn waveform(&self, entry: &Entry) -> Option<Arc<waveform::Peaks>> {
-        self.waveforms.get(&entry.id).filter(|(key, _)| key == entry).map(|(_, peaks)| peaks.clone())
+        self.known(entry)?.peaks.clone()
     }
+
     pub(super) fn invalidate(&mut self) {
-        self.dirty = true;
+        self.refreshed = None;
     }
+
+    fn missing(&self) -> impl Iterator<Item = &Entry> {
+        self.rows.iter().filter(|entry| self.known(entry).is_none_or(|known| known.round != self.round))
+    }
+
+    /// Whether rows wait to be looked up.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.missing().next().is_some()
+    }
+
+    /// Takes in what was looked up, and has the rows that weren't yet looked
+    /// up. Returns whether what a row shows changed.
     pub(super) fn update(&mut self, shown: bool) -> bool {
         if !shown {
-            self.retain_visible(Vec::new());
+            self.rows.clear();
         }
         let mut changed = false;
-        if let Some(worker) = &self.worker {
-            match worker.try_recv() {
-                Ok(results) => {
-                    for (entry, status, peaks) in results {
-                        if self.visible.contains(&entry) {
-                            changed |= self.get(&entry) != status;
-                            if let Some(peaks) = peaks {
-                                self.waveforms.insert(entry.id, (entry.clone(), peaks));
-                            } else {
-                                self.waveforms.remove(&entry.id);
-                            }
-                            self.values.insert(entry.id, (entry, status));
-                        }
-                    }
-                    self.worker = None;
-                }
-                Err(TryRecvError::Disconnected) => self.worker = None,
-                Err(TryRecvError::Empty) => return false,
-            }
+        for ((entry, round), (availability, peaks)) in self.reader.take() {
+            changed |= self.get(&entry) != availability;
+            self.known.insert(entry.id, Known { entry, round, availability, peaks });
         }
-        // Work done in this window marks the badges dirty. The periodic check
-        // only catches other windows and changed files, so it can be slow.
-        if shown
-            && !self.visible.is_empty()
-            && (self.dirty || self.last.is_none_or(|last| last.elapsed() >= Duration::from_secs(30)))
-        {
-            let entries = self.visible.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("playlist-cache-status".into())
-                .spawn(move || {
-                    let results = entries
-                        .into_iter()
-                        .map(|entry| {
-                            let video =
-                                entry.video.is_some_and(|spec| cache::cached(&entry.path, spec, &entry.directory));
-                            let peaks = entry
-                                .audio
-                                .and_then(|stream| waveform::load_cached(&entry.path, stream, &entry.directory).ok())
-                                .map(Arc::new);
-                            let audio = peaks.is_some();
-                            (entry, Availability { video, audio }, peaks)
-                        })
-                        .collect();
-                    let _ = tx.send(results);
-                })
-                .is_ok()
-            {
-                self.worker = Some(rx);
-                self.dirty = false;
-                self.last = Some(Instant::now());
-            }
+        // Work done in this window asks for a new round. The periodic one only
+        // catches other windows and changed files, so it can be slow. In
+        // between, only rows that scrolled into view are looked up.
+        if !self.rows.is_empty() && self.refreshed.is_none_or(|at| at.elapsed() >= REFRESH) {
+            self.refreshed = Some(Instant::now());
+            self.round += 1;
         }
+        let missing = self.missing().map(|entry| (entry.clone(), self.round)).collect();
+        self.reader.want("playlist-cache-status", missing, || {
+            |(entry, _): &(Entry, u64), _: &AtomicBool| {
+                let video = entry.video.is_some_and(|spec| cache::cached(&entry.path, spec, cache_dir()));
+                let peaks = entry
+                    .audio
+                    .and_then(|stream| waveform::load_cached(&entry.path, stream, cache_dir()).ok())
+                    .map(Arc::new);
+                (Availability { video, audio: peaks.is_some() }, peaks)
+            }
+        });
         changed
     }
 }

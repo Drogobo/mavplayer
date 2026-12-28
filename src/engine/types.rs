@@ -10,7 +10,8 @@ pub enum MediaSource {
     File(PathBuf),
     Url(String),
     /// A DVD-Video disc: a device (`/dev/sr0`, `D:`), an ISO image, or a
-    /// folder containing `VIDEO_TS`. `title` 0 means "pick automatically".
+    /// folder containing `VIDEO_TS`. `title` 0 means "with its menus" (or
+    /// the main feature, in a build without libdvdnav).
     Dvd {
         path: String,
         title: u32,
@@ -121,6 +122,12 @@ pub struct Track {
 }
 
 impl Track {
+    /// Subtitles that are text, not pictures.
+    pub fn is_text_subtitle(&self) -> bool {
+        const PICTURES: &[&str] = &["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "dvb_teletext", "xsub"];
+        self.kind == TrackKind::Subtitle && !PICTURES.contains(&self.codec.as_str())
+    }
+
     pub fn label(&self, n: usize) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(t) = &self.title {
@@ -150,53 +157,76 @@ impl Track {
     }
 }
 
+/// Languages by their ISO 639 codes (the two-letter one first) and English name.
+const LANGUAGES: &[(&[&str], &str)] = &[
+    (&["en", "eng"], "English"),
+    (&["fr", "fre", "fra"], "French"),
+    (&["de", "ger", "deu"], "German"),
+    (&["es", "spa"], "Spanish"),
+    (&["it", "ita"], "Italian"),
+    (&["pt", "por"], "Portuguese"),
+    (&["ru", "rus"], "Russian"),
+    (&["ja", "jpn"], "Japanese"),
+    (&["zh", "chi", "zho"], "Chinese"),
+    (&["ko", "kor"], "Korean"),
+    (&["nl", "dut", "nld"], "Dutch"),
+    (&["sv", "swe"], "Swedish"),
+    // A Norwegian desktop says "nb" or "nn", most tracks "nor".
+    (&["no", "nor", "nb", "nob", "nn", "nno"], "Norwegian"),
+    (&["da", "dan"], "Danish"),
+    (&["fi", "fin"], "Finnish"),
+    (&["pl", "pol"], "Polish"),
+    (&["cs", "cze", "ces"], "Czech"),
+    (&["hu", "hun"], "Hungarian"),
+    (&["tr", "tur"], "Turkish"),
+    (&["el", "gre", "ell"], "Greek"),
+    (&["he", "heb"], "Hebrew"),
+    (&["ar", "ara"], "Arabic"),
+    (&["hi", "hin"], "Hindi"),
+    (&["th", "tha"], "Thai"),
+    (&["uk", "ukr"], "Ukrainian"),
+    (&["ro", "rum", "ron"], "Romanian"),
+    (&["bg", "bul"], "Bulgarian"),
+    (&["hr", "hrv"], "Croatian"),
+    (&["sr", "srp"], "Serbian"),
+    (&["vi", "vie"], "Vietnamese"),
+    (&["id", "ind"], "Indonesian"),
+];
+
+/// The two-letter code and name of a language given as a code or by name.
+fn language(l: &str) -> Option<(&'static str, &'static str)> {
+    LANGUAGES
+        .iter()
+        .find(|(codes, name)| name.eq_ignore_ascii_case(l) || codes.iter().any(|c| c.eq_ignore_ascii_case(l)))
+        .map(|(codes, name)| (codes[0], *name))
+}
+
 /// Expands common ISO 639 language codes.
 pub fn language_name(code: &str) -> String {
-    let name = match code.to_ascii_lowercase().as_str() {
-        "en" | "eng" => "English",
-        "fr" | "fre" | "fra" => "French",
-        "de" | "ger" | "deu" => "German",
-        "es" | "spa" => "Spanish",
-        "it" | "ita" => "Italian",
-        "pt" | "por" => "Portuguese",
-        "ru" | "rus" => "Russian",
-        "ja" | "jpn" => "Japanese",
-        "zh" | "chi" | "zho" => "Chinese",
-        "ko" | "kor" => "Korean",
-        "nl" | "dut" | "nld" => "Dutch",
-        "sv" | "swe" => "Swedish",
-        "no" | "nor" | "nob" => "Norwegian",
-        "da" | "dan" => "Danish",
-        "fi" | "fin" => "Finnish",
-        "pl" | "pol" => "Polish",
-        "cs" | "cze" | "ces" => "Czech",
-        "hu" | "hun" => "Hungarian",
-        "tr" | "tur" => "Turkish",
-        "el" | "gre" | "ell" => "Greek",
-        "he" | "heb" => "Hebrew",
-        "ar" | "ara" => "Arabic",
-        "hi" | "hin" => "Hindi",
-        "th" | "tha" => "Thai",
-        "uk" | "ukr" => "Ukrainian",
-        "ro" | "rum" | "ron" => "Romanian",
-        "bg" | "bul" => "Bulgarian",
-        "hr" | "hrv" => "Croatian",
-        "sr" | "srp" => "Serbian",
-        "vi" | "vie" => "Vietnamese",
-        "id" | "ind" => "Indonesian",
-        "und" => "Undetermined",
-        _ => return code.to_string(),
-    };
-    name.to_string()
+    match language(code) {
+        Some((_, name)) => name.to_string(),
+        None if code.eq_ignore_ascii_case("und") => "Undetermined".to_string(),
+        None => code.to_string(),
+    }
+}
+
+/// A language ("eng", "en", "English") as its two-letter code.
+#[cfg_attr(not(has_dvdnav), allow(dead_code))]
+pub fn language_code(l: &str) -> Option<String> {
+    let l = l.trim();
+    match language(l) {
+        Some((code, _)) => Some(code.to_string()),
+        None => (l.len() == 2 && l.chars().all(|c| c.is_ascii_alphabetic())).then(|| l.to_ascii_lowercase()),
+    }
 }
 
 /// Does `lang` (a stream tag) match a user preference such as "en" / "eng"?
 pub fn language_matches(lang: &str, pref: &str) -> bool {
-    let (a, b) = (lang.trim().to_ascii_lowercase(), pref.trim().to_ascii_lowercase());
+    let (a, b) = (lang.trim(), pref.trim());
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    a == b || language_name(&a).eq_ignore_ascii_case(&language_name(&b))
+    a.eq_ignore_ascii_case(b) || language(a).is_some_and(|a| Some(a) == language(b))
 }
 
 /// The desktop's languages, most preferred first, as ISO 639-1 codes
@@ -277,6 +307,24 @@ impl MediaInfo {
     pub fn has_video(&self) -> bool {
         self.tracks_of(TrackKind::Video).any(|t| !t.is_cover_art)
     }
+
+    /// Music files such as Ogg keep the tags on their audio stream: takes
+    /// `title` and `artist` from there where the container has none. (A
+    /// video's audio track may have a title too, but that names the track,
+    /// such as "Commentary".)
+    pub(super) fn take_audio_tags(&mut self, title: Option<String>, artist: Option<String>) {
+        if self.has_video() {
+            return;
+        }
+        if self.title.is_none() && title.is_some() {
+            // Not the track's name as well.
+            for t in self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio && t.title == title) {
+                t.title = None;
+            }
+            self.title = title;
+        }
+        self.artist = self.artist.take().or(artist);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -320,6 +368,24 @@ pub struct Selected {
     pub subtitle: Option<TrackId>,
 }
 
+impl Selected {
+    pub fn get(&self, kind: TrackKind) -> Option<TrackId> {
+        match kind {
+            TrackKind::Video => self.video,
+            TrackKind::Audio => self.audio,
+            TrackKind::Subtitle => self.subtitle,
+        }
+    }
+
+    pub fn set(&mut self, kind: TrackKind, id: Option<TrackId>) {
+        match kind {
+            TrackKind::Video => self.video = id,
+            TrackKind::Audio => self.audio = id,
+            TrackKind::Subtitle => self.subtitle = id,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
     pub status: Status,
@@ -336,9 +402,27 @@ pub struct PlaybackState {
     pub cache_end: f64,
     pub dropped_frames: u64,
     pub decoded_frames: u64,
-    pub seeking: bool,
     /// Where a DVD played with its menus is (`None` for anything else).
     pub dvd: Option<DvdState>,
+}
+
+impl PlaybackState {
+    /// The local file open, if it is one.
+    pub fn file(&self) -> Option<&std::path::Path> {
+        match &self.source {
+            Some(MediaSource::File(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Which stream of the media the selected `kind` track is (`None` for a
+    /// subtitle file, or nothing selected).
+    pub fn stream(&self, kind: TrackKind) -> Option<usize> {
+        match self.selected.get(kind) {
+            Some(TrackId::Stream(index)) => Some(index),
+            _ => None,
+        }
+    }
 }
 
 /// The part of a DVD that is playing.
@@ -423,7 +507,6 @@ impl Default for PlaybackState {
             cache_end: f64::NAN,
             dropped_frames: 0,
             decoded_frames: 0,
-            seeking: false,
             dvd: None,
         }
     }
@@ -696,7 +779,7 @@ impl Default for AudioFx {
 }
 
 /// Engine-level configuration (the user-facing settings that influence decoding).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EngineConfig {
     pub hwdec: HwDecode,
     pub deinterlace: Deinterlace,
@@ -818,6 +901,47 @@ mod tests {
             bitrate: 0,
             external_path: None,
         }
+    }
+
+    #[test]
+    fn stream_tags_name_music_but_not_videos() {
+        let titled = |kind, title: &str| Track { title: Some(title.into()), ..track(0, kind, "") };
+        let tag = |s: &str| Some(s.to_string());
+        // An Ogg file, its cover art listed as a video track.
+        let cover = Track { is_cover_art: true, ..track(1, TrackKind::Video, "") };
+        let mut m = media(vec![titled(TrackKind::Audio, "Song"), cover]);
+        m.take_audio_tags(tag("Song"), tag("Band"));
+        assert_eq!((m.title, m.artist, &m.tracks[0].title), (tag("Song"), tag("Band"), &None));
+        // A film without a title, but with a named audio track.
+        let mut m = media(vec![track(0, TrackKind::Video, ""), titled(TrackKind::Audio, "Commentary")]);
+        m.take_audio_tags(tag("Commentary"), None);
+        assert_eq!((m.title, &m.tracks[1].title), (None, &tag("Commentary")));
+        // The container's own tags win.
+        let mut m = media(vec![titled(TrackKind::Audio, "Stream")]);
+        (m.title, m.artist) = (tag("File"), tag("Someone"));
+        m.take_audio_tags(tag("Stream"), tag("Band"));
+        assert_eq!((m.title, m.artist, &m.tracks[0].title), (tag("File"), tag("Someone"), &tag("Stream")));
+    }
+
+    #[test]
+    fn languages_match_by_any_code_or_name() {
+        for (tag, pref) in [("eng", "en"), ("ger", "deu"), ("fre", "French"), ("nor", "nb"), ("nno", "no")] {
+            assert!(language_matches(tag, pref) && language_matches(pref, tag), "{tag} {pref}");
+        }
+        assert!(language_matches("xx", "XX"));
+        for (tag, pref) in [("en", "de"), ("", ""), ("und", "en"), ("xx", "yy")] {
+            assert!(!language_matches(tag, pref), "{tag} {pref}");
+        }
+        assert_eq!(language_name("jpn"), "Japanese");
+        assert_eq!(language_name("und"), "Undetermined");
+        assert_eq!(language_name("tlh"), "tlh");
+        let code = |l| language_code(l);
+        assert_eq!(code("eng").as_deref(), Some("en"));
+        assert_eq!(code(" DE ").as_deref(), Some("de"));
+        assert_eq!(code("French").as_deref(), Some("fr"));
+        assert_eq!(code("nb").as_deref(), Some("no"));
+        assert_eq!(code("cy").as_deref(), Some("cy"));
+        assert_eq!(code("und"), None);
     }
 
     fn media(tracks: Vec<Track>) -> MediaInfo {

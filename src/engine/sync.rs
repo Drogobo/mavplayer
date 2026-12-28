@@ -1,4 +1,4 @@
-//! Queues and clocks shared between the engine threads.
+//! Queues, clocks and values shared between the engine threads.
 //!
 //! The design follows ffplay: every flush (seek) bumps a queue's *serial*.
 //! Packets, frames and clocks carry the serial they were produced under, so
@@ -8,13 +8,139 @@ use super::av::{Frame, Packet};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Monotonic time in seconds.
 pub fn now() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// An `f64` that several threads read and write.
+pub struct AtomicF64(AtomicU64);
+
+impl AtomicF64 {
+    pub fn new(v: f64) -> Self {
+        Self(AtomicU64::new(v.to_bits()))
+    }
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Acquire))
+    }
+    pub fn set(&self, v: f64) {
+        self.0.store(v.to_bits(), Ordering::Release)
+    }
+}
+
+/// A width and height that several threads read and write as one value.
+pub struct AtomicSize(AtomicU64);
+
+impl AtomicSize {
+    pub fn new(size: (u32, u32)) -> Self {
+        Self(AtomicU64::new(Self::pack(size)))
+    }
+    pub fn get(&self) -> (u32, u32) {
+        Self::unpack(self.0.load(Ordering::Relaxed))
+    }
+    pub fn set(&self, size: (u32, u32)) {
+        self.0.store(Self::pack(size), Ordering::Relaxed);
+    }
+    /// Sets the size and returns the one before.
+    pub fn swap(&self, size: (u32, u32)) -> (u32, u32) {
+        Self::unpack(self.0.swap(Self::pack(size), Ordering::Relaxed))
+    }
+    fn pack((w, h): (u32, u32)) -> u64 {
+        ((w as u64) << 32) | h as u64
+    }
+    fn unpack(v: u64) -> (u32, u32) {
+        ((v >> 32) as u32, v as u32)
+    }
+}
+
+/// A setting the UI changes while the engine's threads use it. A thread that
+/// uses it all the time keeps a [`Followed`] copy, which costs one atomic
+/// load to keep up to date.
+pub struct Versioned<T> {
+    value: Mutex<T>,
+    /// Counts the changes.
+    version: AtomicU64,
+}
+
+impl<T: Clone + PartialEq> Versioned<T> {
+    pub fn new(value: T) -> Self {
+        Self { value: Mutex::new(value), version: AtomicU64::new(0) }
+    }
+
+    /// Changes the value. Returns the old one, or `None` if it was the same.
+    pub fn set(&self, value: T) -> Option<T> {
+        let mut v = self.value.lock();
+        if *v == value {
+            return None;
+        }
+        self.version.fetch_add(1, Ordering::Release);
+        Some(std::mem::replace(&mut *v, value))
+    }
+
+    pub fn get(&self) -> T {
+        self.value.lock().clone()
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.value.lock())
+    }
+
+    pub fn follow(&self) -> Followed<T> {
+        let v = self.value.lock();
+        Followed { value: v.clone(), version: self.version.load(Ordering::Acquire) }
+    }
+}
+
+/// One thread's copy of a [`Versioned`] setting.
+pub struct Followed<T> {
+    value: T,
+    version: u64,
+}
+
+impl<T: Clone + PartialEq> Followed<T> {
+    /// Takes in a change made since the last look.
+    pub fn refresh(&mut self, from: &Versioned<T>) {
+        if from.version.load(Ordering::Acquire) != self.version {
+            *self = from.follow();
+        }
+    }
+
+    /// Differs after every change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl<T> std::ops::Deref for Followed<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+/// A value someone else changes, and since when it has been what it is: for
+/// what should wait until it has settled.
+pub struct Steady<T> {
+    value: T,
+    since: Instant,
+}
+
+impl<T: PartialEq> Steady<T> {
+    pub fn new(value: T) -> Self {
+        Self { value, since: Instant::now() }
+    }
+
+    /// Takes in the value as it is now. Returns how long it has been that.
+    pub fn see(&mut self, value: T) -> Duration {
+        if value != self.value {
+            *self = Self::new(value);
+        }
+        self.since.elapsed()
+    }
 }
 
 pub struct QueuedPacket {
@@ -37,6 +163,8 @@ pub struct PacketQueue {
     cv: Condvar,
     serial: AtomicI32,
     abort: AtomicBool,
+    /// See [`PacketQueue::from`].
+    from: AtomicF64,
 }
 
 impl PacketQueue {
@@ -46,11 +174,19 @@ impl PacketQueue {
             cv: Condvar::new(),
             serial: AtomicI32::new(0),
             abort: AtomicBool::new(false),
+            from: AtomicF64::new(f64::NAN),
         }
     }
 
     pub fn serial(&self) -> i32 {
         self.serial.load(Ordering::Acquire)
+    }
+
+    /// The stream time (seconds) an exact seek went to: what comes before it
+    /// is decoded, as later pictures need it, but not played. NaN (which
+    /// nothing is before) otherwise.
+    pub fn from(&self) -> f64 {
+        self.from.get()
     }
 
     pub fn put(&self, pkt: Packet) {
@@ -76,7 +212,13 @@ impl PacketQueue {
 
     /// Discards everything and starts a new serial.
     pub fn flush(&self) {
+        self.flush_to(None);
+    }
+
+    /// Like `flush`, for an exact seek to `from` (see [`PacketQueue::from`]).
+    pub fn flush_to(&self, from: Option<f64>) {
         let mut g = self.inner.lock();
+        self.from.set(from.unwrap_or(f64::NAN));
         g.pkts.clear();
         g.bytes = 0;
         g.duration = 0;
@@ -153,6 +295,13 @@ pub struct VideoFrame {
     /// Set when filters fitted the picture to the window (tone mapping, GPU
     /// upscaling): the window size they did it for.
     pub fitted: Option<(u32, u32)>,
+}
+
+impl VideoFrame {
+    /// The same picture again (not copied).
+    pub fn clone_ref(&self) -> Option<VideoFrame> {
+        Some(VideoFrame { frame: self.frame.clone_ref()?, ..*self })
+    }
 }
 
 pub struct FrameQueue {
@@ -241,14 +390,27 @@ impl FrameQueue {
     }
 }
 
-#[derive(Clone, Copy)]
 struct ClockInner {
+    /// Media time at `at`.
     pts: f64,
-    pts_drift: f64,
-    last_updated: f64,
+    /// When `pts` was right ([`now`] time).
+    at: f64,
     speed: f64,
     serial: i32,
     paused: bool,
+}
+
+impl ClockInner {
+    fn value(&self, t: f64) -> f64 {
+        if self.paused { self.pts } else { self.pts + (t - self.at) * self.speed }
+    }
+
+    /// Restarts from the current value, for a change to how the clock runs.
+    fn rebase(&mut self) {
+        let t = now();
+        self.pts = self.value(t);
+        self.at = t;
+    }
 }
 
 /// A media clock that advances in real time (scaled by `speed`) between updates.
@@ -258,48 +420,20 @@ pub struct Clock {
 
 impl Clock {
     pub fn new() -> Self {
-        let t = now();
-        Self {
-            inner: Mutex::new(ClockInner {
-                pts: f64::NAN,
-                pts_drift: f64::NAN,
-                last_updated: t,
-                speed: 1.0,
-                serial: -1,
-                paused: false,
-            }),
-        }
+        Self { inner: Mutex::new(ClockInner { pts: f64::NAN, at: now(), speed: 1.0, serial: -1, paused: false }) }
     }
 
     /// Current value, or NaN if the clock belongs to an obsolete serial.
     pub fn get(&self, queue_serial: i32) -> f64 {
-        let c = *self.inner.lock();
-        if c.serial != queue_serial {
-            return f64::NAN;
-        }
-        if c.paused {
-            c.pts
-        } else {
-            let t = now();
-            c.pts_drift + t - (t - c.last_updated) * (1.0 - c.speed)
-        }
+        let c = self.inner.lock();
+        if c.serial == queue_serial { c.value(now()) } else { f64::NAN }
     }
 
-    /// Current value regardless of serial.
-    pub fn get_any(&self) -> f64 {
-        let s = self.inner.lock().serial;
-        self.get(s)
-    }
-
-    pub fn serial(&self) -> i32 {
-        self.inner.lock().serial
-    }
-
+    /// Sets the clock to have been at `pts` at `time`.
     pub fn set_at(&self, pts: f64, serial: i32, time: f64) {
         let mut c = self.inner.lock();
         c.pts = pts;
-        c.last_updated = time;
-        c.pts_drift = pts - time;
+        c.at = time;
         c.serial = serial;
     }
 
@@ -308,27 +442,67 @@ impl Clock {
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let v = self.get_any();
-        let s = self.serial();
-        if v.is_finite() {
-            self.set(v, s);
-        }
-        self.inner.lock().speed = speed;
+        let mut c = self.inner.lock();
+        c.rebase();
+        c.speed = speed;
     }
 
     pub fn set_paused(&self, paused: bool) {
-        let v = self.get_any();
-        let s = self.serial();
         let mut c = self.inner.lock();
-        if c.paused == paused {
-            return;
+        if c.paused != paused {
+            c.rebase();
+            c.paused = paused;
         }
-        c.paused = paused;
-        drop(c);
-        if v.is_finite() {
-            self.set(v, s);
-        } else {
-            self.inner.lock().last_updated = now();
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_keeps_its_place_when_speed_or_pause_changes() {
+        let c = Clock::new();
+        assert!(c.get(-1).is_nan() && c.get(0).is_nan());
+        // Ten seconds ago it was at 100 s.
+        c.set_at(100.0, 3, now() - 10.0);
+        let near = |want: f64| {
+            let v = c.get(3);
+            assert!((v - want).abs() < 0.2, "{v} instead of {want}");
+        };
+        near(110.0);
+        assert!(c.get(2).is_nan(), "another serial's time");
+        c.set_speed(2.0);
+        near(110.0);
+        c.set_at(100.0, 3, now() - 10.0);
+        near(120.0);
+        c.set_paused(true);
+        near(120.0);
+        c.inner.lock().at -= 5.0; // five seconds pass
+        near(120.0);
+        c.set_paused(false);
+        near(120.0);
+    }
+
+    #[test]
+    fn followed_settings_see_changes_only() {
+        let v = Versioned::new(1);
+        let mut f = v.follow();
+        assert_eq!(v.set(1), None);
+        let before = f.version();
+        f.refresh(&v);
+        assert_eq!((*f, f.version()), (1, before));
+        assert_eq!(v.set(2), Some(1));
+        assert_eq!(*f, 1);
+        f.refresh(&v);
+        assert_eq!(*f, 2);
+        assert_ne!(f.version(), before);
+    }
+
+    #[test]
+    fn size_survives_packing() {
+        let s = AtomicSize::new((3840, 2160));
+        assert_eq!(s.swap((1, u32::MAX)), (3840, 2160));
+        assert_eq!(s.get(), (1, u32::MAX));
     }
 }

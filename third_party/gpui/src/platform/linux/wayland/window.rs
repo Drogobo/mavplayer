@@ -35,7 +35,7 @@ use crate::{
     platform::{
         PlatformAtlas, PlatformInputHandler, PlatformWindow,
         blade::{BladeContext, BladeRenderer, BladeSurfaceConfig},
-        linux::wayland::{display::WaylandDisplay, serial::SerialKind},
+        linux::wayland::{display::WaylandDisplay, serial::SerialKind, session::WindowSession},
     },
 };
 use crate::{WindowKind, scene::Scene};
@@ -114,13 +114,17 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
-    // MavPlayer patch: what an unmapped toplevel forgets, to set again when
-    // it is shown (`set_visible`).
+    // MavPlayer patch: what to set again when a hidden window is shown
+    // (`set_visible`), which makes a new toplevel.
     title: Option<String>,
     min_size: Option<Size<Pixels>>,
     hidden: bool,
     /// An activation token to use once the window is mapped again.
     activation_token: Option<String>,
+    /// Where the compositor remembers the window's place.
+    session: Option<WindowSession>,
+    /// The compositor doesn't show the window (it is minimized, say).
+    suspended: bool,
 }
 
 #[derive(Clone)]
@@ -165,6 +169,7 @@ impl WaylandWindowState {
         xdg_surface: xdg_surface::XdgSurface,
         toplevel: xdg_toplevel::XdgToplevel,
         decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+        session: Option<WindowSession>,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
@@ -229,7 +234,38 @@ impl WaylandWindowState {
             min_size: options.window_min_size,
             hidden: false,
             activation_token: None,
+            session,
+            suspended: false,
         })
+    }
+
+    /// MavPlayer patch: destroys what makes the surface a window. The
+    /// compositor then remembers its place, if there is a session.
+    fn destroy_toplevel(&mut self) {
+        if let Some(session) = &mut self.session {
+            // KWin remembers the window as it is when it goes: a suspended one
+            // would come back minimized, and a maximized one's place would be
+            // the whole screen. The place it had the last time it went in
+            // sight and not maximized has to do. (Don't leave maximized first:
+            // KWin's animation of that outlasts the one of closing, so the
+            // window flashed up again after fading out.)
+            if self.suspended || self.maximized {
+                session.stop_following();
+            } else if self.fullscreen {
+                // Nothing is seen of this one. `fullscreen` stays as it is,
+                // for whoever shows the window again.
+                self.toplevel.unset_fullscreen();
+            }
+        }
+        if let Some(decoration) = self.decoration.take() {
+            decoration.destroy();
+        }
+        self.toplevel.destroy();
+        if let Some(session) = &mut self.session {
+            session.stop_following();
+        }
+        self.xdg_surface.destroy();
+        self.in_progress_configure = None;
     }
 
     pub fn is_transparent(&self) -> bool {
@@ -277,18 +313,25 @@ impl Drop for WaylandWindow {
         let client = state.client.clone();
 
         state.renderer.destroy();
-        if let Some(decoration) = &state.decoration {
-            decoration.destroy();
-        }
         if let Some(blur) = &state.blur {
             blur.release();
         }
-        state.toplevel.destroy();
+        if !state.hidden {
+            state.destroy_toplevel();
+        }
+        if let Some(session) = state.session.take() {
+            session.close();
+        }
         if let Some(viewport) = &state.viewport {
             viewport.destroy();
         }
-        state.xdg_surface.destroy();
         state.surface.destroy();
+        // MavPlayer patch: when the app quits, the event loop has ended and
+        // nothing else sends this, but the compositor is to remember where the
+        // window goes back to.
+        if let Some(backend) = state.surface.backend().upgrade() {
+            backend.flush().ok();
+        }
 
         let state_ptr = self.0.clone();
         state
@@ -301,6 +344,29 @@ impl Drop for WaylandWindow {
             .detach();
         drop(state);
     }
+}
+
+/// MavPlayer patch: makes `surface` a window. What follows, up to the next
+/// commit, is about how it first appears.
+fn create_toplevel(
+    globals: &Globals,
+    surface: &wl_surface::WlSurface,
+    session: Option<&mut WindowSession>,
+) -> (
+    xdg_surface::XdgSurface,
+    XdgToplevel,
+    Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+) {
+    let xdg_surface = globals.wm_base.get_xdg_surface(surface, &globals.qh, surface.id());
+    let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+    if let Some(session) = session {
+        session.restore(&toplevel, &globals.qh);
+    }
+    // Attempt to set up window decorations based on the requested configuration
+    let decoration = globals.decoration_manager.as_ref().map(|decoration_manager| {
+        decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
+    });
+    (xdg_surface, toplevel, decoration)
 }
 
 impl WaylandWindow {
@@ -322,10 +388,10 @@ impl WaylandWindow {
         parent: Option<XdgToplevel>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
-        let xdg_surface = globals
-            .wm_base
-            .get_xdg_surface(&surface, &globals.qh, surface.id());
-        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+        let mut session =
+            params.session.clone().and_then(|id| WindowSession::open(&globals, &surface, id));
+        let (xdg_surface, toplevel, decoration) =
+            create_toplevel(&globals, &surface, session.as_mut());
 
         if params.kind == WindowKind::Floating {
             toplevel.set_parent(parent.as_ref());
@@ -339,14 +405,6 @@ impl WaylandWindow {
             fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
         }
 
-        // Attempt to set up window decorations based on the requested configuration
-        let decoration = globals
-            .decoration_manager
-            .as_ref()
-            .map(|decoration_manager| {
-                decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
-            });
-
         let viewport = globals
             .viewporter
             .as_ref()
@@ -359,6 +417,7 @@ impl WaylandWindow {
                 xdg_surface,
                 toplevel,
                 decoration,
+                session,
                 appearance,
                 viewport,
                 client,
@@ -394,6 +453,12 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
+    pub fn set_session_id(&self, id: String) {
+        if let Some(session) = &mut self.state.borrow_mut().session {
+            session.id = Some(id);
+        }
+    }
+
     /// A frame callback is done (or the first configure arrived).
     pub fn frame(&self) {
         self.frame_loop.pending.set(false);
@@ -402,9 +467,11 @@ impl WaylandWindowStatePtr {
 
     fn run_frame(&self) {
         let mut state = self.state.borrow_mut();
-        // MavPlayer patch: a hidden window draws nothing (a buffer attached
-        // now would map it without a configure). Showing it starts again.
-        if state.hidden {
+        // MavPlayer patch: a window that is hidden or not configured yet draws
+        // nothing (a buffer attached now would map it without its state: a
+        // fullscreen one appeared out of place for a frame). Its first
+        // configure draws.
+        if state.hidden || !state.acknowledged_first_configure {
             return;
         }
         // MavPlayer patch: the next frame callback is asked for in
@@ -479,7 +546,11 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
+                    // MavPlayer patch: also after leaving fullscreen, if the
+                    // compositor leaves the size to the window (one that has
+                    // been fullscreen from the start): it stayed screen-sized.
+                    let got_unmaximized = (state.maximized && !configure.maximized)
+                        || (state.fullscreen && configure.size.is_none());
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
@@ -600,6 +671,7 @@ impl WaylandWindowStatePtr {
                 let mut fullscreen = false;
                 let mut maximized = false;
                 let mut resizing = false;
+                let mut suspended = false;
 
                 for state in states {
                     match state {
@@ -610,6 +682,7 @@ impl WaylandWindowStatePtr {
                             fullscreen = true;
                         }
                         xdg_toplevel::State::Resizing => resizing = true,
+                        xdg_toplevel::State::Suspended => suspended = true,
                         xdg_toplevel::State::TiledTop => {
                             tiling.top = true;
                         }
@@ -633,6 +706,7 @@ impl WaylandWindowStatePtr {
                 }
 
                 let mut state = self.state.borrow_mut();
+                state.suspended = suspended;
                 state.in_progress_configure = Some(InProgressConfigure {
                     size,
                     fullscreen,
@@ -1060,14 +1134,16 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_title(&mut self, title: &str) {
         let mut state = self.borrow_mut();
-        state.toplevel.set_title(title.to_string());
         state.title = Some(title.to_string());
+        if !state.hidden {
+            state.toplevel.set_title(title.to_string());
+        }
     }
 
-    // MavPlayer patch. Attaching no buffer unmaps the toplevel, which then
-    // forgets its title, app ID and the like. To map it again: set those,
-    // commit without a buffer, and draw once the configure is acknowledged,
-    // as for a new window.
+    // MavPlayer patch. Hiding makes the surface no window any more, and
+    // showing makes it one again, as for a new window: its first configure
+    // brings its size, and then it draws. (Unmapping by attaching no buffer
+    // keeps the toplevel, but one that was mapped can't be restored.)
     fn set_visible(&self, visible: bool) {
         let mut state = self.borrow_mut();
         if state.hidden != visible {
@@ -1078,10 +1154,14 @@ impl PlatformWindow for WaylandWindow {
         // showing must be able to start the frame loop again.
         self.0.frame_loop.pending.set(false);
         if !visible {
+            state.destroy_toplevel();
             state.surface.attach(None, 0, 0);
             state.surface.commit();
             return;
         }
+        let state = &mut *state;
+        (state.xdg_surface, state.toplevel, state.decoration) =
+            create_toplevel(&state.globals, &state.surface, state.session.as_mut());
         if let Some(title) = state.title.clone() {
             state.toplevel.set_title(title);
         }
@@ -1094,8 +1174,19 @@ impl PlatformWindow for WaylandWindow {
         if let Some(decoration) = state.decoration.as_ref() {
             decoration.set_mode(state.decorations.to_xdg());
         }
+        if state.maximized {
+            state.toplevel.set_maximized();
+        }
+        if state.fullscreen {
+            state.toplevel.set_fullscreen(None);
+        }
+        state.suspended = false;
         state.acknowledged_first_configure = false;
         state.surface.commit();
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.borrow().session.as_ref()?.id.clone()
     }
 
     fn set_app_id(&mut self, app_id: &str) {
@@ -1115,8 +1206,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn zoom(&self) {
-        let state = self.borrow();
-        if !state.maximized {
+        let mut state = self.borrow_mut();
+        if state.hidden {
+            // MavPlayer patch: how it will be when it is shown again.
+            state.maximized = !state.maximized;
+        } else if !state.maximized {
             state.toplevel.set_maximized();
         } else {
             state.toplevel.unset_maximized();
@@ -1125,7 +1219,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn toggle_fullscreen(&self) {
         let mut state = self.borrow_mut();
-        if !state.fullscreen {
+        if state.hidden {
+            state.fullscreen = !state.fullscreen;
+        } else if !state.fullscreen {
             state.toplevel.set_fullscreen(None);
         } else {
             state.toplevel.unset_fullscreen();

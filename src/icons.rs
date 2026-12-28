@@ -13,130 +13,27 @@ use std::sync::{OnceLock, RwLock};
 
 include!(concat!(env!("OUT_DIR"), "/bundled_icons.rs"));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Icon {
-    Play,
-    Pause,
-    Stop,
-    Previous,
-    Next,
-    SeekBack,
-    SeekForward,
-    VolumeHigh,
-    VolumeMedium,
-    VolumeLow,
-    VolumeMuted,
-    Fullscreen,
-    ExitFullscreen,
-    Playlist,
-    Search,
-    RepeatAll,
-    RepeatOne,
-    Shuffle,
-    RepeatOff,
-    Settings,
-    Subtitles,
-    WindowClose,
-    WindowMinimize,
-    WindowMaximize,
-    WindowRestore,
-    OpenFile,
-    /// A playlist file (Open playlist file).
-    PlaylistFile,
-    OpenFolder,
-    Add,
-    Remove,
-    Clear,
-    Disc,
-    Url,
-    Info,
-    Audio,
-    Video,
-    Up,
-    Down,
-    Screenshot,
-    ChevronRight,
-    ChevronLeft,
-    Check,
-    DropDown,
-    Menu,
-    More,
-    Save,
-    Delete,
-    ZoomIn,
-    ZoomOut,
-    Reset,
-    About,
-    Speakers,
-    Recent,
-    Speed,
-    AppGeneric,
-    Eject,
+macro_rules! icons {
+    ($($(#[$doc:meta])* $icon:ident => $name:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Icon {
+            $($(#[$doc])* $icon,)*
+        }
+
+        const ALL: &[Icon] = &[$(Icon::$icon),*];
+
+        impl Icon {
+            pub fn freedesktop_name(self) -> &'static str {
+                match self {
+                    $(Icon::$icon => $name,)*
+                }
+            }
+        }
+    };
 }
+include!("icon_table.rs");
 
 impl Icon {
-    pub fn freedesktop_name(self) -> &'static str {
-        use Icon::*;
-        match self {
-            Play => "media-playback-start",
-            Pause => "media-playback-pause",
-            Stop => "media-playback-stop",
-            Previous => "media-skip-backward",
-            Next => "media-skip-forward",
-            SeekBack => "media-seek-backward",
-            SeekForward => "media-seek-forward",
-            VolumeHigh => "audio-volume-high",
-            VolumeMedium => "audio-volume-medium",
-            VolumeLow => "audio-volume-low",
-            VolumeMuted => "audio-volume-muted",
-            Fullscreen => "view-fullscreen",
-            ExitFullscreen => "view-restore",
-            Playlist => "view-list",
-            Search => "edit-find",
-            RepeatAll => "media-playlist-repeat",
-            RepeatOne => "media-playlist-repeat-song",
-            Shuffle => "media-playlist-shuffle",
-            RepeatOff => "media-playlist-consecutive",
-            Settings => "preferences-system",
-            Subtitles => "media-view-subtitles",
-            WindowClose => "window-close",
-            WindowMinimize => "window-minimize",
-            WindowMaximize => "window-maximize",
-            WindowRestore => "window-restore",
-            OpenFile => "document-open",
-            PlaylistFile => "playlist",
-            OpenFolder => "folder-open",
-            Add => "list-add",
-            Remove => "list-remove",
-            Clear => "edit-clear-all",
-            Disc => "media-optical-dvd",
-            Url => "globe",
-            Info => "dialog-information",
-            Audio => "audio-x-generic",
-            Video => "video-x-generic",
-            Up => "go-up",
-            Down => "go-down",
-            Screenshot => "camera-photo",
-            ChevronRight => "pan-end",
-            ChevronLeft => "pan-start",
-            Check => "object-select",
-            DropDown => "pan-down",
-            Menu => "open-menu",
-            More => "view-more",
-            Save => "document-save",
-            Delete => "edit-delete",
-            ZoomIn => "zoom-in",
-            ZoomOut => "zoom-out",
-            Reset => "view-refresh",
-            About => "help-about",
-            Speakers => "audio-speakers",
-            Recent => "document-open-recent",
-            Speed => "speedometer",
-            AppGeneric => "multimedia-player",
-            Eject => "media-eject",
-        }
-    }
-
     /// Asset path for `gpui::svg().path(..)`.
     /// Called for every icon on every render, so both answers are cached.
     pub fn path(self) -> SharedString {
@@ -196,65 +93,6 @@ pub fn init_system_icons(done: impl FnOnce() + Send + 'static) {
         let _ = done;
     }
 }
-
-const ALL: &[Icon] = &[
-    Icon::Play,
-    Icon::Pause,
-    Icon::Stop,
-    Icon::Previous,
-    Icon::Next,
-    Icon::SeekBack,
-    Icon::SeekForward,
-    Icon::VolumeHigh,
-    Icon::VolumeMedium,
-    Icon::VolumeLow,
-    Icon::VolumeMuted,
-    Icon::Fullscreen,
-    Icon::ExitFullscreen,
-    Icon::Playlist,
-    Icon::Search,
-    Icon::RepeatAll,
-    Icon::RepeatOne,
-    Icon::Shuffle,
-    Icon::RepeatOff,
-    Icon::Settings,
-    Icon::Subtitles,
-    Icon::WindowClose,
-    Icon::WindowMinimize,
-    Icon::WindowMaximize,
-    Icon::WindowRestore,
-    Icon::OpenFile,
-    Icon::PlaylistFile,
-    Icon::OpenFolder,
-    Icon::Add,
-    Icon::Remove,
-    Icon::Clear,
-    Icon::Disc,
-    Icon::Url,
-    Icon::Info,
-    Icon::Audio,
-    Icon::Video,
-    Icon::Up,
-    Icon::Down,
-    Icon::Screenshot,
-    Icon::ChevronRight,
-    Icon::ChevronLeft,
-    Icon::Check,
-    Icon::DropDown,
-    Icon::Menu,
-    Icon::More,
-    Icon::Save,
-    Icon::Delete,
-    Icon::ZoomIn,
-    Icon::ZoomOut,
-    Icon::Reset,
-    Icon::About,
-    Icon::Speakers,
-    Icon::Recent,
-    Icon::Speed,
-    Icon::AppGeneric,
-    Icon::Eject,
-];
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -442,17 +280,5 @@ impl AssetSource for Assets {
             .map(|(n, _)| SharedString::from(format!("icons/{n}.svg")))
             .filter(|p| p.starts_with(path))
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_icon_is_bundled() {
-        let missing: Vec<_> =
-            ALL.iter().map(|i| i.freedesktop_name()).filter(|n| !BUNDLED_ICONS.iter().any(|(b, _)| b == n)).collect();
-        assert!(missing.is_empty(), "add to ICONS in build.rs: {missing:?}");
     }
 }

@@ -1,12 +1,12 @@
 //! Video decode thread: decode → (optional) libavfilter chain → frame queue.
 
-use super::SessionCtx;
 use super::av::{self, FormatCtx, Frame, ff};
 use super::decoder::{DecodeResult, Decoder, GpuResize, GpuUpload};
 use super::filters::Graph;
-use super::sync::VideoFrame;
+use super::sync::{Followed, Steady, VideoFrame};
 use super::types::*;
 use super::upscale::{self, Plan};
+use super::{SessionCtx, present};
 use std::os::raw::c_int;
 use std::ptr;
 use std::sync::Arc;
@@ -142,7 +142,7 @@ fn build_chain(
     }
     if cfg.tone_map_hdr && is_hdr(frame) && av::filter_available("zscale") && av::filter_available("tonemap") {
         // Tone mapping in linear float is expensive: do it at display size.
-        let (dw, dh) = super::present::output_size(frame.width(), frame.height(), sar, target, false);
+        let (dw, dh) = present::output_size(frame.width(), frame.height(), sar, target, false);
         let (dw, dh) = (dw & !1, dh & !1);
         if dw < frame.width() as u32 || dh < frame.height() as u32 {
             let filter = match cfg.scale_quality {
@@ -271,18 +271,19 @@ fn gpu_resize(
     if upscale.is_some_and(|window| upscale::plan(cfg, w, h, sar, window).is_some()) {
         return None;
     }
-    let (dw, dh) = super::present::gpu_size(w, h, sar, room);
+    let (dw, dh) = present::gpu_size(w, h, sar, room);
     // As decoded, in a format swscale converts fast, for a presenter that
     // can't convert on the GPU: just download it.
     if (dw, dh) == (w, h)
         && frame.sw_format() == ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int
-        && !super::present::gpu_convert_ok()
+        && !present::gpu_convert_ok()
     {
         return None;
     }
     Some(GpuResize { w: dw, h: dh, quality: cfg.scale_quality })
 }
 
+/// What a filter graph was built for.
 #[derive(PartialEq, Clone)]
 struct GraphKey {
     w: i32,
@@ -295,324 +296,368 @@ struct GraphKey {
     serial: i32,
 }
 
-pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, stop: Arc<AtomicBool>) {
+struct FilterGraph {
+    key: GraphKey,
+    graph: Graph,
+    /// It has given a picture.
+    works: bool,
+}
+
+/// The window size filters are built for. It follows the window's, but not
+/// at every step while that is changing: meanwhile the presenter scales.
+struct FilterSize {
+    size: (u32, u32),
+    /// When `size` last changed.
+    changed: Instant,
+    window: Steady<(u32, u32)>,
+    /// The serial `size` was last chosen for: after a seek, the size the
+    /// window has now is taken at once (a paused picture is redone that way).
+    serial: i32,
+}
+
+pub fn run_decoder(ctx: Arc<SessionCtx>, dec: Decoder, info: StreamInfo, stop: Arc<AtomicBool>) {
+    let mut stage = VideoStage::new(ctx, dec, info);
     let mut frame = Frame::new();
-    let mut filtered = Frame::new();
-    let mut graph: Option<(GraphKey, Graph)> = None;
-    let mut adj_gen = u64::MAX;
-    let mut adj = VideoAdjust::default();
-    let frame_dur =
-        if info.frame_rate.num > 0 && info.frame_rate.den > 0 { 1.0 / av::q2d(info.frame_rate) } else { 0.0 };
-    let mut reported_fmt = false;
-    let mut saw_interlaced = false;
-    let mut cfg = ctx.controls.config.lock().clone();
-    let mut cfg_check = 0u32;
-    // The window size the chain is built for, and a newer one waiting to
-    // settle (see RESIZE_SETTLE).
-    let mut target = ctx.controls.target_size();
-    let mut pending_target = (target, Instant::now());
-    let mut retargeted = Instant::now();
-    // GPU upscaling that failed to start; not retried until settings change.
-    let mut broken_upscale: Option<upscale::ShaderSetKey> = None;
-    // Filters that failed on this video, not tried again until the settings
-    // (or the video's format) ask for something else; it plays without them.
-    let mut broken_chain: Option<Chain> = None;
-    // Whether the current graph has given a picture yet.
-    let mut graph_works = false;
-    // Hardware frames come out of the decoder still on the GPU, to be
-    // resized there (`gpu_resize`) or downloaded whole.
-    dec.keep_hw = true;
-    // The decoded size and pixel aspect of pictures resized on the GPU.
-    let mut source: Option<(i32, i32, f64)> = None;
-    // The serial `target` was last chosen for: after a seek, the size the
-    // window has now is taken at once (a paused picture is redone that way).
-    let mut target_serial = -1;
-    let mut to_gpu =
-        ToGpu { up: GpuUpload::new(), allowed: false, target, room: target, quality: cfg.scale_quality, active: false };
-
-    while ctx.alive() && !stop.load(Ordering::Acquire) {
-        match dec.decode(&mut frame) {
+    while stage.ctx.alive() && !stop.load(Ordering::Acquire) {
+        match stage.dec.decode(&mut frame) {
             DecodeResult::Aborted => break,
-            DecodeResult::Eof => {
-                // The last frames a deinterlacer still holds.
-                if let Some((k, g)) = graph.as_mut()
-                    && k.serial == dec.pkt_serial
-                {
-                    g.push_eof();
-                    let otb = g.out_time_base();
-                    while g.pull(&mut filtered) {
-                        let p = av::ts_to_secs(filtered.raw().pts, otb);
-                        if !p.is_finite() {
-                            filtered.unref();
-                            continue;
-                        }
-                        let sar = frame_sar(&filtered, &info);
-                        let dur = frame_duration(&filtered, otb, frame_dur);
-                        let vf = VideoFrame {
-                            frame: filtered.take(),
-                            pts: p,
-                            duration: dur,
-                            serial: k.serial,
-                            sar,
-                            source,
-                            fitted: None,
-                        };
-                        if !push(&ctx, &dec, &mut to_gpu, vf) {
-                            break;
-                        }
-                    }
-                }
-                graph = None;
-                // Its graph holds the CUDA device, which the decoder lets go
-                // of a while after the end (`Decoder::park`).
-                to_gpu.up = GpuUpload::new();
-                ctx.video_finished.store(dec.finished, Ordering::Release);
-                // A seek past the last picture (the audio goes on longer):
-                // none will come to end it.
-                if ctx.vq.serial() == dec.finished && ctx.frames.len() == 0 && ctx.seek_req.lock().is_none() {
-                    ctx.seeking.store(false, Ordering::Release);
-                }
-                ctx.wake_demuxer();
-                continue;
-            }
-            DecodeResult::Frame => {}
-            DecodeResult::Restart => {
-                // Decoding restarts at a keyframe: from where playback is.
-                // (A DVD's navigator decides where reading goes; its short
-                // GOPs bring the next keyframe soon enough.)
-                #[cfg(has_dvdnav)]
-                let nav = ctx.nav.lock().is_some();
-                #[cfg(not(has_dvdnav))]
-                let nav = false;
-                if !nav {
-                    ctx.request_seek(super::SeekRequest {
-                        target: ctx.position(),
-                        relative: false,
-                        precise: true,
-                        direction: 0,
-                        origin: 0.0,
-                    });
-                }
-                graph = None;
-                continue;
-            }
+            DecodeResult::Frame => stage.process(&mut frame),
+            DecodeResult::Eof => stage.finish(),
+            DecodeResult::Restart => stage.restart(),
         }
-        let serial = dec.pkt_serial;
-        let tb = info.time_base;
+        frame.unref();
+    }
+}
+
+/// Everything between the video decoder and the frame queue: resizing on the
+/// GPU, downloading, filters.
+struct VideoStage {
+    ctx: Arc<SessionCtx>,
+    dec: Decoder,
+    info: StreamInfo,
+    /// Seconds a frame lasts by the stream's frame rate (0 if unknown).
+    frame_dur: f64,
+    adj: Followed<VideoAdjust>,
+    cfg: Followed<EngineConfig>,
+    size: FilterSize,
+    graph: Option<FilterGraph>,
+    filtered: Frame,
+    /// GPU upscaling that failed to start; not retried until settings change.
+    broken_upscale: Option<upscale::ShaderSetKey>,
+    /// Filters that failed on this video, not tried again until the settings
+    /// (or the video's format) ask for something else; it plays without them.
+    broken_chain: Option<Chain>,
+    /// The decoded size and pixel aspect of pictures resized on the GPU.
+    source: Option<(i32, i32, f64)>,
+    to_gpu: ToGpu,
+    saw_interlaced: bool,
+    /// The UI knows the pixel format and colours.
+    format_reported: bool,
+}
+
+impl VideoStage {
+    fn new(ctx: Arc<SessionCtx>, dec: Decoder, info: StreamInfo) -> Self {
+        let fr = info.frame_rate;
+        let window = ctx.controls.target_size.get();
+        Self {
+            frame_dur: if fr.num > 0 && fr.den > 0 { 1.0 / av::q2d(fr) } else { 0.0 },
+            adj: ctx.controls.video_adjust.follow(),
+            cfg: ctx.controls.config.follow(),
+            size: FilterSize { size: window, changed: Instant::now(), window: Steady::new(window), serial: -1 },
+            graph: None,
+            filtered: Frame::new(),
+            broken_upscale: None,
+            broken_chain: None,
+            source: None,
+            to_gpu: ToGpu { up: GpuUpload::new(), fit: None, active: false },
+            saw_interlaced: false,
+            format_reported: false,
+            ctx,
+            dec,
+            info,
+        }
+    }
+
+    /// Takes a decoded picture to the frame queue.
+    fn process(&mut self, frame: &mut Frame) {
+        let serial = self.dec.pkt_serial;
         let ts = frame.raw().best_effort_timestamp;
-        let pts = av::ts_to_secs(ts, tb);
+        let pts = av::ts_to_secs(ts, self.info.time_base);
         unsafe { (*frame.0).pts = ts };
-
         // Exact seek: skip frames before the target (not cover art, which is
-        // the picture for the whole file).
-        if !info.attached_pic
-            && let Some(t) = *ctx.seek_target.lock()
-            && t.video == serial
-            && pts.is_finite()
-            && pts + frame_dur.max(0.001) * 0.5 < t.pts
-        {
-            frame.unref();
-            continue;
+        // the picture for the whole file). Never true for a NaN.
+        let off = self.dec.queue.from() - pts;
+        if off > self.frame_dur.max(0.001) * 0.5 && !self.info.attached_pic && !self.ctx.seeks.good_enough(off) {
+            return;
         }
 
-        tag_hdr(&mut frame);
-        if !reported_fmt {
-            reported_fmt = true;
-            log::debug!("startup: first video frame decoded at {:.0} ms", crate::ms_since_start());
-            let (pf, cs, hdr) = (av::pix_fmt_name(frame.sw_format()), color_desc(&frame), is_hdr(&frame));
-            ctx.update_state(|st| {
-                if let Some(v) = st.video.as_mut() {
-                    v.pix_fmt = pf;
-                    v.color = cs;
-                    v.hdr = hdr;
-                }
-            });
+        tag_hdr(frame);
+        if !self.format_reported {
+            self.report_format(frame);
         }
+        self.adj.refresh(&self.ctx.controls.video_adjust);
+        self.cfg.refresh(&self.ctx.controls.config);
+        self.saw_interlaced |= frame.raw().flags & ff::AV_FRAME_FLAG_INTERLACED as c_int != 0;
+        // Until the window has a size there is nothing to fit pictures to.
+        let sized = self.ctx.controls.target_known.load(Ordering::Relaxed);
+        let upscale = sized && self.broken_upscale.as_ref().is_none_or(|k| *k != upscale::ShaderSetKey::of(&self.cfg));
+        self.follow_window(frame, serial, upscale);
+        self.take_screenshot(frame);
 
-        {
-            let g = ctx.controls.video_adjust.lock();
-            if g.0 != adj_gen {
-                adj_gen = g.0;
-                adj = g.1.clone();
+        let mut chain = self.chain(frame, upscale);
+        if self.dec.is_hw(frame) {
+            if self.resize_on_gpu(frame, chain.desc.is_empty(), sized, upscale) {
+                chain = self.chain(frame, upscale);
             }
+            // A picture with no filters left to run waits in the queue on the
+            // GPU, and the presenter fits it to the window and converts it
+            // there as it downloads it. Anything else is downloaded now.
+            if self.source.is_some() && chain.desc.is_empty() && present::gpu_convert_ok() {
+                self.dec.release_downloads();
+            } else if !self.dec.download(frame) {
+                return;
+            }
+        } else {
+            self.source = None;
         }
-        cfg_check = cfg_check.wrapping_add(1);
-        if cfg_check.is_multiple_of(30) || info.attached_pic {
-            cfg = ctx.controls.config.lock().clone();
+        let may_upload =
+            self.cfg.hwdec != HwDecode::Off && chain.upscale.is_none() && sized && present::gpu_convert_ok();
+        self.to_gpu.fit = may_upload.then(|| UploadFit {
+            window: self.size.size,
+            room: self.ctx.controls.room_for(self.size.size),
+            quality: self.cfg.scale_quality,
+        });
+
+        if chain.desc.is_empty() || self.broken_chain.as_ref() == Some(&chain) {
+            self.graph = None;
+            self.queue(frame, pts, self.info.time_base, serial, None);
+        } else {
+            self.filter(frame, chain, pts, serial);
         }
-        saw_interlaced |= frame.raw().flags & ff::AV_FRAME_FLAG_INTERLACED as c_int != 0;
-        let t = ctx.controls.target_size();
-        if t != pending_target.0 {
-            pending_target = (t, Instant::now());
+    }
+
+    fn report_format(&mut self, frame: &Frame) {
+        self.format_reported = true;
+        log::debug!("startup: first video frame decoded at {:.0} ms", crate::ms_since_start());
+        self.ctx.update_state(|st| {
+            if let Some(v) = st.video.as_mut() {
+                v.pix_fmt = av::pix_fmt_name(frame.sw_format());
+                v.color = color_desc(frame);
+                v.hdr = is_hdr(frame);
+            }
+        });
+    }
+
+    /// Chooses the window size to build filters for, for `frame` of `serial`.
+    /// `upscale`: GPU upscaling may be used.
+    fn follow_window(&mut self, frame: &Frame, serial: i32, upscale: bool) {
+        let window = self.ctx.controls.target_size.get();
+        let steady_for = self.size.window.see(window);
+        let new_serial = std::mem::replace(&mut self.size.serial, serial) != serial;
+        if window == self.size.size {
+            return;
         }
-        let try_upscale = ctx.controls.target_known.load(Ordering::Relaxed)
-            && broken_upscale.as_ref().is_none_or(|k| *k != upscale::ShaderSetKey::of(&cfg));
-        if t != target {
-            // A GPU upscaling graph is rebuilt (or started) for a new size
-            // only once the window has stopped changing size, other filters
-            // every now and then; meanwhile the presenter scales. (Cover art
-            // is decoded again only once it has: see `redo_cover`.)
-            let playing = (graph.is_some() || source.is_some() || to_gpu.active) && !info.attached_pic;
-            let upscaling = || {
-                graph.as_ref().is_some_and(|(k, _)| k.chain.upscale.is_some())
-                    || (try_upscale
-                        && upscale::plan(&cfg, frame.width(), frame.height(), frame_sar(&frame, &info), t).is_some())
+        // (Cover art is decoded again only once the window's size has
+        // settled: see `redo_cover`.)
+        let playing = (self.graph.is_some() || self.source.is_some() || self.to_gpu.active) && !self.info.attached_pic;
+        let upscaling = || {
+            self.graph.as_ref().is_some_and(|g| g.key.chain.upscale.is_some())
+                || (upscale && {
+                    let (w, h, sar) = (frame.width(), frame.height(), frame_sar(frame, &self.info));
+                    upscale::plan(&self.cfg, w, h, sar, window).is_some()
+                })
+        };
+        let now = !playing
+            || new_serial
+            || if upscaling() {
+                steady_for >= RESIZE_SETTLE
+            } else {
+                self.graph.is_none() || self.size.changed.elapsed() >= RESIZE_STEP
             };
-            let now = !playing
-                || serial != target_serial
-                || if upscaling() {
-                    pending_target.1.elapsed() >= RESIZE_SETTLE
-                } else {
-                    graph.is_none() || retargeted.elapsed() >= RESIZE_STEP
-                };
-            if now {
-                target = t;
-                retargeted = Instant::now();
-            }
+        if now {
+            self.size.size = window;
+            self.size.changed = Instant::now();
         }
-        target_serial = serial;
+    }
 
-        // A screenshot of a picture that was resized on the GPU: save this
-        // one, as decoded (downloaded whole), instead.
-        let shot = ctx.screenshot_req.lock().take();
-        if let Some(path) = shot {
-            let whole = frame.clone_ref().map(|mut f| (!dec.is_hw(&f) || dec.download(&mut f), f));
-            match whole {
-                Some((true, whole)) => {
-                    super::present::save_screenshot(ctx.clone(), whole, frame_sar(&frame, &info), path);
-                }
-                _ => ctx.emit(PlayerEvent::Warning("Screenshot failed".into())),
+    /// Takes the screenshot asked for of a picture that was resized on the
+    /// GPU: saves this one, as decoded (downloaded whole), instead.
+    fn take_screenshot(&mut self, frame: &Frame) {
+        let Some(path) = self.ctx.screenshot_req.lock().take() else { return };
+        let whole = frame.clone_ref().map(|mut f| (!self.dec.is_hw(&f) || self.dec.download(&mut f), f));
+        match whole {
+            Some((true, whole)) => {
+                present::save_screenshot(self.ctx.clone(), whole, frame_sar(frame, &self.info), path)
             }
+            _ => self.ctx.emit(PlayerEvent::Warning("Screenshot failed".into())),
         }
+    }
+
+    fn chain(&self, frame: &Frame, upscale: bool) -> Chain {
+        build_chain(&self.adj, &self.cfg, &self.info, frame, self.saw_interlaced, self.size.size, upscale)
+    }
+
+    /// Resizes a hardware frame on the GPU if that is worth it. `plain`: no
+    /// filters are to run.
+    fn resize_on_gpu(&mut self, frame: &mut Frame, plain: bool, sized: bool, upscale: bool) -> bool {
+        let window = self.size.size;
         // With no filters to run, pictures keep room for any window size and
         // the presenter fits them (on the GPU: swscale would pay for every
         // extra pixel).
-        let plain = build_chain(&adj, &cfg, &info, &frame, saw_interlaced, target, try_upscale).desc.is_empty();
-        let room = if plain && super::present::gpu_convert_ok() { ctx.controls.room_for(target) } else { target };
-        let mut on_gpu = false;
-        if dec.is_hw(&frame) {
-            let decoded = (frame.width(), frame.height(), frame_sar(&frame, &info));
-            let resize = if ctx.controls.target_known.load(Ordering::Relaxed) && dec.can_resize(&frame) {
-                gpu_resize(&adj, &cfg, &info, &frame, saw_interlaced, room, try_upscale.then_some(target))
-            } else {
-                None
-            };
-            let resized = resize.is_some_and(|rs| dec.resize_on_gpu(&mut frame, rs));
-            source = resized.then_some(decoded);
-            on_gpu = true;
+        let room = if plain && present::gpu_convert_ok() { self.ctx.controls.room_for(window) } else { window };
+        let decoded = (frame.width(), frame.height(), frame_sar(frame, &self.info));
+        let resize = if sized && self.dec.can_resize(frame) {
+            let upscale = upscale.then_some(window);
+            gpu_resize(&self.adj, &self.cfg, &self.info, frame, self.saw_interlaced, room, upscale)
         } else {
-            source = None;
-        }
-        let chain = build_chain(&adj, &cfg, &info, &frame, saw_interlaced, target, try_upscale);
-        to_gpu.allowed = cfg.hwdec != HwDecode::Off
-            && chain.upscale.is_none()
-            && ctx.controls.target_known.load(Ordering::Relaxed)
-            && super::present::gpu_convert_ok();
-        to_gpu.target = target;
-        to_gpu.room = ctx.controls.room_for(target);
-        to_gpu.quality = cfg.scale_quality;
-        // A picture with no filters left to run waits in the queue on the
-        // GPU, and the presenter fits it to the window and converts it there
-        // as it downloads it. Anything else is downloaded now.
-        if on_gpu {
-            if source.is_some() && chain.desc.is_empty() && super::present::gpu_convert_ok() {
-                dec.release_downloads();
-            } else if !dec.download(&mut frame) {
-                frame.unref();
-                continue;
-            }
-        }
+            None
+        };
+        let resized = resize.is_some_and(|r| self.dec.resize_on_gpu(frame, r));
+        self.source = resized.then_some(decoded);
+        resized
+    }
 
-        if chain.desc.is_empty() || broken_chain.as_ref() == Some(&chain) {
-            graph = None;
-            let sar = frame_sar(&frame, &info);
-            let dur = frame_duration(&frame, tb, frame_dur);
-            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source, fitted: None };
-            if !push(&ctx, &dec, &mut to_gpu, vf) {
-                continue;
-            }
-            continue;
-        }
-
+    /// Runs `chain` on `frame` and queues what comes out.
+    fn filter(&mut self, frame: &mut Frame, chain: Chain, pts: f64, serial: i32) {
+        let sar = frame.raw().sample_aspect_ratio;
         let key = GraphKey {
             w: frame.width(),
             h: frame.height(),
             fmt: frame.format(),
             chain,
-            sar: unsafe { ((*frame.0).sample_aspect_ratio.num, (*frame.0).sample_aspect_ratio.den) },
+            sar: (sar.num, sar.den),
             serial,
         };
-        if graph.as_ref().map(|(k, _)| k != &key).unwrap_or(true) {
+        if self.graph.as_ref().is_none_or(|g| g.key != key) {
+            let upscaling = key.chain.upscale.is_some();
             let t0 = Instant::now();
-            graph_works = false;
-            graph = match make_graph(&frame, &info, &key.chain) {
-                Ok(g) => {
-                    if key.chain.upscale.is_some() {
+            match make_graph(frame, &self.info, &key.chain) {
+                Ok(graph) => {
+                    if upscaling {
                         log::debug!("upscale: graph built in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
                     }
-                    Some((key, g))
+                    self.graph = Some(FilterGraph { key, graph, works: false });
                 }
-                Err(e) if key.chain.upscale.is_some() => {
+                Err(e) if upscaling => {
                     // Play on without it; the next frame builds the rest.
                     log::warn!("GPU upscaling disabled: {e}");
-                    ctx.emit(PlayerEvent::Warning(format!("GPU upscaling failed: {e}")));
-                    broken_upscale = Some(upscale::ShaderSetKey::of(&cfg));
-                    frame.unref();
-                    continue;
+                    self.ctx.emit(PlayerEvent::Warning(format!("GPU upscaling failed: {e}")));
+                    self.broken_upscale = Some(upscale::ShaderSetKey::of(&self.cfg));
+                    self.graph = None;
+                    return;
                 }
                 Err(e) => {
-                    log::warn!("video filters disabled: {e}");
-                    ctx.emit(PlayerEvent::Warning(format!("Video filter error: {e}")));
-                    broken_chain = Some(key.chain);
-                    None
+                    self.give_up_filters(key.chain, e);
+                    self.queue(frame, pts, self.info.time_base, serial, None);
+                    return;
                 }
-            };
+            }
         }
-        let Some((k, g)) = graph.as_mut() else {
-            let sar = frame_sar(&frame, &info);
-            let dur = frame_duration(&frame, tb, frame_dur);
-            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source, fitted: None };
-            push(&ctx, &dec, &mut to_gpu, vf);
-            continue;
-        };
+        let Some(g) = &mut self.graph else { return };
+        let upscaling = g.key.chain.upscale.is_some();
         // libplacebo times its output by frame durations: give untimed
         // frames the stream's frame rate (or a tick).
-        if k.chain.upscale.is_some() && frame.raw().duration <= 0 {
-            let d = if frame_dur > 0.0 { (frame_dur / av::q2d(tb)).round() as i64 } else { 1 };
-            unsafe { (*frame.0).duration = d.max(1) };
+        if upscaling && frame.raw().duration <= 0 {
+            let ticks = (self.frame_dur / av::q2d(self.info.time_base)).round() as i64;
+            unsafe { (*frame.0).duration = ticks.max(1) };
         }
-        if let Err(e) = g.push(&mut frame) {
+        if let Err(e) = g.graph.push(frame) {
             log::debug!("{e}");
             // Some filters only find out what they can't do from the first
             // picture. Without this none would ever be shown.
-            if !graph_works && k.chain.upscale.is_none() {
-                log::warn!("video filters disabled: {e}");
-                ctx.emit(PlayerEvent::Warning(format!("Video filter error: {e}")));
-                broken_chain = Some(k.chain.clone());
+            match self.graph.take() {
+                Some(g) if !g.works && !upscaling => self.give_up_filters(g.key.chain, e),
+                _ => {}
             }
-            graph = None;
-            frame.unref();
-            continue;
+            return;
         }
+        // The filters hold a reference, and work in place if it is the only one.
         frame.unref();
-        let otb = g.out_time_base();
-        while g.pull(&mut filtered) {
-            graph_works = true;
-            let p = av::ts_to_secs(filtered.raw().pts, otb);
-            let sar = frame_sar(&filtered, &info);
-            let dur = frame_duration(&filtered, otb, frame_dur);
-            let vf = VideoFrame {
-                frame: filtered.take(),
-                pts: if p.is_finite() { p } else { pts },
-                duration: dur,
-                serial,
-                sar,
-                source,
-                fitted: k.chain.fits.then_some(target),
-            };
-            if !push(&ctx, &dec, &mut to_gpu, vf) {
+        self.queue_filtered(Some(pts));
+    }
+
+    /// Plays on without `chain`, which failed.
+    fn give_up_filters(&mut self, chain: Chain, e: anyhow::Error) {
+        log::warn!("video filters disabled: {e}");
+        self.ctx.emit(PlayerEvent::Warning(format!("Video filter error: {e}")));
+        self.broken_chain = Some(chain);
+        self.graph = None;
+    }
+
+    /// Queues the pictures that have come out of the filters. One without a
+    /// timestamp gets `pts`, or is dropped if there is none.
+    fn queue_filtered(&mut self, pts: Option<f64>) {
+        let Some(mut g) = self.graph.take() else { return };
+        let mut filtered = std::mem::replace(&mut self.filtered, Frame::new());
+        let tb = g.graph.out_time_base();
+        let fitted = g.key.chain.fits.then_some(self.size.size);
+        while g.graph.pull(&mut filtered) {
+            g.works = true;
+            let p = Some(av::ts_to_secs(filtered.raw().pts, tb)).filter(|p| p.is_finite()).or(pts);
+            if let Some(p) = p
+                && !self.queue(&mut filtered, p, tb, g.key.serial, fitted)
+            {
                 break;
             }
+            filtered.unref();
+        }
+        self.filtered = filtered;
+        self.graph = Some(g);
+    }
+
+    /// Moves `frame` (its duration in units of `tb`) to the frame queue,
+    /// waiting while that is full. False if it is no longer wanted there.
+    fn queue(
+        &mut self,
+        frame: &mut Frame,
+        pts: f64,
+        tb: ff::AVRational,
+        serial: i32,
+        fitted: Option<(u32, u32)>,
+    ) -> bool {
+        let sar = frame_sar(frame, &self.info);
+        let duration = frame_duration(frame, tb, self.frame_dur);
+        let mut vf = VideoFrame { frame: frame.take(), pts, duration, serial, sar, source: self.source, fitted };
+        self.to_gpu.apply(&mut vf);
+        let wanted = self.ctx.frames.push(vf, |s| self.dec.queue.serial() != s);
+        if let Some(mut st) = self.ctx.shared.state.try_lock()
+            && self.ctx.is_current()
+        {
+            st.decoded_frames += 1;
+        }
+        wanted
+    }
+
+    /// The end of the stream (until a seek).
+    fn finish(&mut self) {
+        // The last frames a deinterlacer still holds.
+        if let Some(g) = self.graph.as_mut().filter(|g| g.key.serial == self.dec.pkt_serial) {
+            g.graph.push_eof();
+            self.queue_filtered(None);
+        }
+        self.graph = None;
+        // Its graph holds the CUDA device, which the decoder lets go of a
+        // while after the end (`Decoder::park`).
+        self.to_gpu.up = GpuUpload::new();
+        let ctx = &self.ctx;
+        ctx.video_finished.store(self.dec.finished, Ordering::Release);
+        // A seek past the last picture (the audio goes on longer): none will
+        // come to end it.
+        if ctx.frames.len() == 0 {
+            ctx.seeks.landed(self.dec.finished);
+        }
+        ctx.wake_demuxer();
+    }
+
+    /// The decoder was reopened and needs a keyframe: decodes again from
+    /// where playback is. (A DVD's navigator decides where reading goes; its
+    /// short GOPs bring the next keyframe soon enough.)
+    fn restart(&mut self) {
+        self.graph = None;
+        if !self.ctx.plays_disc() {
+            let pos = self.ctx.position();
+            self.ctx.seeks.end(); // the one under way has lost its picture
+            self.ctx.seek_to(pos);
         }
     }
 }
@@ -622,46 +667,37 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
 /// presenter's swscale.
 struct ToGpu {
     up: GpuUpload,
-    /// Set for each decoded picture: whether this may be done (no shader
-    /// upscaling, the window size known), the window's size, the size to
-    /// keep room for (see [`gpu_resize`]) and the scaling filter.
-    allowed: bool,
-    target: (u32, u32),
-    room: (u32, u32),
-    quality: ScaleQuality,
+    /// Set for each decoded picture; `None` if it may not be done (shader
+    /// upscaling, no window size yet).
+    fit: Option<UploadFit>,
     /// The last picture went to the GPU.
     active: bool,
+}
+
+/// What uploaded pictures are resized for: the window's size, the size to
+/// keep room for (see [`gpu_resize`]) and the scaling filter.
+#[derive(Clone, Copy)]
+struct UploadFit {
+    window: (u32, u32),
+    room: (u32, u32),
+    quality: ScaleQuality,
 }
 
 impl ToGpu {
     fn apply(&mut self, vf: &mut VideoFrame) {
         self.active = false;
-        if !self.allowed || vf.source.is_some() {
-            return;
-        }
+        let Some(fit) = self.fit.filter(|_| vf.source.is_none()) else { return };
         let (w, h, sar) = (vf.frame.width(), vf.frame.height(), vf.sar);
-        let fit = |size| {
-            let (w, h) = super::present::gpu_size(w, h, sar, size);
-            GpuResize { w, h, quality: self.quality }
+        let resize = |size| {
+            let (w, h) = present::gpu_size(w, h, sar, size);
+            GpuResize { w, h, quality: fit.quality }
         };
-        if GpuUpload::worth_it(&vf.frame, fit(self.target)) && self.up.run(&mut vf.frame, fit(self.room)) {
+        if GpuUpload::worth_it(&vf.frame, resize(fit.window)) && self.up.run(&mut vf.frame, resize(fit.room)) {
             vf.source = Some((w, h, sar));
             vf.sar = 1.0;
             self.active = true;
         }
     }
-}
-
-fn push(ctx: &SessionCtx, dec: &Decoder, to_gpu: &mut ToGpu, mut vf: VideoFrame) -> bool {
-    to_gpu.apply(&mut vf);
-    let q = dec.queue.clone();
-    let ok = ctx.frames.push(vf, |s| q.serial() != s);
-    if let Some(mut st) = ctx.shared.state.try_lock()
-        && ctx.is_current()
-    {
-        st.decoded_frames += 1;
-    }
-    ok
 }
 
 fn frame_sar(f: &Frame, info: &StreamInfo) -> f64 {

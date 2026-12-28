@@ -4,6 +4,7 @@
 //! that one is on.
 
 use super::dialogs::{Dialog, Tabs};
+use super::fields::Field;
 use super::menu::MenuItem as M;
 use super::player::PlayerView;
 use super::widgets::icon;
@@ -257,7 +258,7 @@ impl PlayerView {
             .child(self.toggle_row(
                 "resume",
                 "Resume where you left off",
-                Some("Remembers the position of files you didn't finish"),
+                Some("Files you didn't finish, and each playlist’s last item. Off: from the beginning"),
                 s.resume_playback,
                 |t, _| t.settings.resume_playback = !t.settings.resume_playback,
                 cx,
@@ -302,11 +303,11 @@ impl PlayerView {
                 ),
             ))
             .child(self.toggle_row(
-                "exact",
-                "Exact seeking",
-                Some("Land on the exact frame instead of the nearest keyframe"),
-                s.exact_seeks,
-                |t, _| t.settings.exact_seeks = !t.settings.exact_seeks,
+                "roughseek",
+                "Rough jumps",
+                Some("Quicker on slow computers, but 5 s can become anything from 3 to 8"),
+                s.rough_seeks,
+                |t, _| t.settings.rough_seeks = !t.settings.rough_seeks,
                 cx,
             ))
             .child(self.row(
@@ -369,7 +370,6 @@ impl PlayerView {
                     s.hwdec,
                     |t, v, cx| {
                         t.settings.hwdec = v;
-                        t.apply_settings(cx);
                         t.reload_current(cx);
                     },
                     cx,
@@ -436,25 +436,18 @@ impl PlayerView {
             "shotdir",
             "Choose…",
             false,
-            |_this, _, w, cx| {
-                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            |this, _, w, cx| {
+                let folder = gpui::PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
                     prompt: Some("Choose".into()),
                     filters: Vec::new(),
+                };
+                this.pick_paths(folder, w, cx, |v, mut paths, _, cx| {
+                    v.settings.screenshot_dir = Some(paths.remove(0));
+                    v.apply_settings(cx);
                 });
-                cx.spawn_in(w, async move |this, cx| {
-                    if let Ok(Ok(Some(p))) = rx.await
-                        && let Some(p) = p.into_iter().next()
-                    {
-                        let _ = this.update(cx, |v, cx| {
-                            v.settings.screenshot_dir = Some(p);
-                            v.apply_settings(cx);
-                        });
-                    }
-                })
-                .detach();
             },
             cx,
         );
@@ -548,25 +541,18 @@ impl PlayerView {
                             "shaderfile",
                             "Choose…",
                             false,
-                            |_this, _, w, cx| {
-                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                            |this, _, w, cx| {
+                                let shader = gpui::PathPromptOptions {
                                     files: true,
                                     directories: false,
                                     multiple: false,
                                     prompt: Some("Choose".into()),
                                     filters: super::file_types::shaders(),
+                                };
+                                this.pick_paths(shader, w, cx, |v, mut paths, _, cx| {
+                                    v.settings.custom_shader = Some(paths.remove(0));
+                                    v.apply_settings(cx);
                                 });
-                                cx.spawn_in(w, async move |this, cx| {
-                                    if let Ok(Ok(Some(p))) = rx.await
-                                        && let Some(p) = p.into_iter().next()
-                                    {
-                                        let _ = this.update(cx, |v, cx| {
-                                            v.settings.custom_shader = Some(p);
-                                            v.apply_settings(cx);
-                                        });
-                                    }
-                                })
-                                .detach();
                             },
                             cx,
                         )
@@ -607,7 +593,6 @@ impl PlayerView {
                     s.audio_device.clone(),
                     |t, v, cx| {
                         t.settings.audio_device = v;
-                        t.apply_settings(cx);
                         t.reload_current(cx);
                     },
                     cx,
@@ -628,7 +613,6 @@ impl PlayerView {
                     s.channels,
                     |t, v, cx| {
                         t.settings.channels = v;
-                        t.apply_settings(cx);
                         t.reload_current(cx);
                     },
                     cx,
@@ -640,10 +624,7 @@ impl PlayerView {
                 "Normalize volume",
                 Some("Evens out loud and quiet passages"),
                 s.audio_fx.normalize,
-                |t, _| {
-                    t.settings.audio_fx.normalize = !t.settings.audio_fx.normalize;
-                    t.player.set_audio_fx(t.settings.audio_fx.clone());
-                },
+                |t, _| t.settings.audio_fx.normalize = !t.settings.audio_fx.normalize,
                 cx,
             ))
             .child(self.row(
@@ -670,7 +651,7 @@ impl PlayerView {
             .child(self.row(
                 "Preferred audio languages",
                 Some("Comma separated, most preferred first"),
-                self.input_box("audio_langs"),
+                self.input_box(Field::AudioLangs),
             ))
     }
 
@@ -689,7 +670,7 @@ impl PlayerView {
                 |t, _| t.set_show_subtitles(!t.settings.show_subtitles),
                 cx,
             ))
-            .child(self.row("Preferred subtitle languages", Some(&sub_langs_hint), self.input_box("sub_langs")))
+            .child(self.row("Preferred subtitle languages", Some(&sub_langs_hint), self.input_box(Field::SubLangs)))
             .child(self.section("Subtitle files"))
             .child(self.toggle_row(
                 "subauto",
@@ -702,7 +683,7 @@ impl PlayerView {
             .child(self.row(
                 "Text encoding",
                 Some("For old subtitle files that aren't UTF-8"),
-                self.input_box("sub_charset"),
+                self.input_box(Field::SubCharset),
             ))
             .child(self.section("Text"))
             .child(self.font_family_row(cx))
@@ -757,11 +738,11 @@ impl PlayerView {
     }
 
     fn font_family_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        use super::render::DefaultFontSource;
-        let entered = self.inputs.get("sub_font_family").map(|i| i.read(cx).text()).unwrap_or_default();
+        use super::subtitle_fonts::DefaultFontSource;
+        let entered = self.input_text(Field::SubFont, cx);
         let candidate = entered.trim();
         let status = if candidate.is_empty() {
-            let source = super::render::default_subtitle_font_source(cx);
+            let source = super::subtitle_fonts::default_font_source(cx);
             let message = match source {
                 DefaultFontSource::System => format!("Default: {DEFAULT_SUB_FONT_FAMILY}"),
                 DefaultFontSource::Bundled => {
@@ -770,8 +751,8 @@ impl PlayerView {
                 DefaultFontSource::Unavailable => format!("Default: {DEFAULT_SUB_FONT_FAMILY} (font unavailable)"),
             };
             Some((message, source != DefaultFontSource::System))
-        } else if super::render::subtitle_available_weights(candidate).is_empty() {
-            let replacement = if super::render::subtitle_available_weights("").is_empty() {
+        } else if super::subtitle_fonts::available_weights(candidate).is_empty() {
+            let replacement = if super::subtitle_fonts::available_weights("").is_empty() {
                 format!("bundled {BUNDLED_SUB_FONT_FAMILY}")
             } else {
                 DEFAULT_SUB_FONT_FAMILY.to_owned()
@@ -799,7 +780,7 @@ impl PlayerView {
     }
 
     fn font_weight_row(&self, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
-        let mut weights = super::render::subtitle_available_weights(&s.sub_font_family);
+        let mut weights = super::subtitle_fonts::available_weights(&s.sub_font_family);
         // A variable font may expose hundreds of valid numeric weights. Offer
         // standard steps and the current value so the menu remains manageable.
         if weights.len() > 40 {
@@ -841,7 +822,7 @@ impl PlayerView {
     /// A partially typed family filters the menu on the next arrow click.
     fn font_family_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let field = self.input_box("sub_font_family");
+        let field = self.input_box(Field::SubFont);
         let arrow = div()
             .id("subtitle-font-family-menu")
             .size(px(30.))
@@ -857,7 +838,7 @@ impl PlayerView {
             .hover(|d| d.bg(theme.hover))
             .child(icon(Icon::DropDown, px(13.), theme.text_dim))
             .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                let entered = this.inputs.get("sub_font_family").map(|input| input.read(cx).text()).unwrap_or_default();
+                let entered = this.input_text(Field::SubFont, cx);
                 // The input initially contains the selected font, not a search
                 // query. On the first click show *all* families. Once the user
                 // edits it to an incomplete name, treat that draft as a filter.
@@ -872,7 +853,7 @@ impl PlayerView {
 
                 // The existing GPUI menu already has a scrolling viewport,
                 // so truncating to 80 families made the rest inaccessible.
-                let matches = super::render::subtitle_font_families()
+                let matches = super::subtitle_fonts::installed_families()
                     .iter()
                     .filter(|family| filter.is_empty() || family.to_lowercase().contains(&filter.to_lowercase()));
                 for family in matches {
@@ -893,17 +874,20 @@ impl PlayerView {
     }
 
     fn select_subtitle_font(&mut self, family: &str, cx: &mut Context<Self>) {
-        if let Some(input) = self.inputs.get("sub_font_family").cloned() {
+        if let Some(input) = self.inputs.get(&Field::SubFont) {
             // Update the visible field even when the value is unchanged.
             input.update(cx, |input, cx| input.set_text(family.to_owned(), cx));
         }
+        self.set_subtitle_font(family, cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_subtitle_font(&mut self, family: &str, cx: &mut Context<Self>) {
         if self.settings.sub_font_family != family {
             self.settings.sub_font_family = family.to_owned();
             self.settings.sub_font_weight =
-                super::render::subtitle_weight_supported(family, self.settings.sub_font_weight);
+                super::subtitle_fonts::supported_weight(family, self.settings.sub_font_weight);
             self.apply_settings(cx);
-        } else {
-            cx.notify();
         }
     }
 
@@ -1585,14 +1569,14 @@ impl PlayerView {
             "Reset",
             false,
             |this, _, w, cx| {
+                // (These aren't preferences: they follow what is done in the window.)
                 let recent = std::mem::take(&mut this.settings.recent);
-                let (repeat, shuffle) = (this.settings.repeat, this.settings.shuffle);
-                this.settings = Settings { recent, repeat, shuffle, ..Default::default() };
+                let Settings { repeat, shuffle, show_playlist, .. } = this.settings;
+                this.settings = Settings { recent, repeat, shuffle, show_playlist, ..Default::default() };
                 this.theme = super::theme::Theme::resolve(this.settings.theme, w);
                 this.apply_settings(cx);
                 // What these pages apply themselves when changed.
                 super::keymap::apply(cx, &this.settings.key_bindings);
-                this.player.set_audio_fx(this.settings.audio_fx.clone());
                 super::shell::set_tray(&this.settings, false, cx);
                 this.osd("Preferences reset", cx);
             },

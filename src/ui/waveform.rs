@@ -1,24 +1,23 @@
 //! Waveform display and its independently cancellable analysis job.
+use super::worker::{FileJob, JobQueue, Poll, Worker};
 use crate::engine::{
     MediaSource, PlaybackState, Player, Status, TrackId,
     waveform::{self, Peaks, Progress},
 };
-use crate::settings::Settings;
+use crate::settings::{Settings, cache_dir};
 use gpui::{AnyElement, Corners, ImageId, RenderImage, canvas, prelude::*, px};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc::{Receiver, TryRecvError},
+    atomic::{AtomicUsize, Ordering},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Request {
     path: PathBuf,
     stream: Option<usize>,
-    directory: PathBuf,
 }
 impl Request {
     fn media(st: &PlaybackState, settings: &Settings) -> Option<Self> {
@@ -33,7 +32,7 @@ impl Request {
         if !media.seekable || !media.duration.is_finite() || media.duration <= 0.0 {
             return None;
         }
-        Some(Self { path: path.clone(), stream: Some(stream), directory: settings.cache_dir() })
+        Some(Self { path: path.clone(), stream: Some(stream) })
     }
     fn wanted(st: &PlaybackState, settings: &Settings, fullscreen: bool) -> Option<Self> {
         let auto_audio = st
@@ -51,17 +50,18 @@ struct Job {
     request: Request,
     force: bool,
 }
-struct Worker {
-    job: Job,
-    manual: bool,
-    stop: Arc<AtomicBool>,
-    progress: Arc<Progress>,
-    result: Receiver<anyhow::Result<(Request, Peaks)>>,
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+impl FileJob for Job {
+    fn path(&self) -> &Path {
+        &self.request.path
     }
+}
+/// The job being worked on.
+struct Active {
+    job: Job,
+    /// Asked for (queued), rather than wanted for what is playing.
+    manual: bool,
+    progress: Arc<Progress>,
+    worker: Worker<anyhow::Result<(Request, Peaks)>>,
 }
 
 pub(super) struct Activity {
@@ -134,28 +134,35 @@ fn reduce_peaks(peaks: &Peaks, columns: usize) -> Peaks {
 #[derive(Default)]
 pub(super) struct Waveform {
     request: Option<Request>,
-    worker: Option<Worker>,
-    queue: std::collections::VecDeque<Job>,
+    active: Option<Active>,
+    queue: JobQueue<Job>,
     peaks: Option<Arc<Peaks>>,
     display_image: Rc<RefCell<DisplayImage>>,
     attempted: bool,
     maintenance: bool,
     manual_done: usize,
     queue_total: Arc<AtomicUsize>,
-    directory: Option<PathBuf>,
 }
 impl Waveform {
     // Changing playback cancels automatic work, not explicitly queued work.
     pub(super) fn reset(&mut self) {
-        if let Some(w) = &self.worker
-            && !w.manual
-        {
-            w.stop.store(true, Ordering::Relaxed);
-        }
+        self.stop_automatic();
         self.request = None;
         self.peaks = None;
         self.display_image.borrow_mut().invalidate();
         self.attempted = false;
+    }
+    /// Stops the work done for what is playing. Returns whether there was any.
+    fn stop_automatic(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| !a.manual && a.worker.stop())
+    }
+    /// The queued job being worked on, if it is one and still wanted.
+    fn manual_active(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.manual && !a.worker.stopped())
+    }
+    fn update_total(&self) {
+        let total = self.manual_done + self.queue.len() + usize::from(self.manual_active());
+        self.queue_total.store(total, Ordering::Relaxed);
     }
     pub(super) fn can_regenerate(&self, st: &PlaybackState, settings: &Settings) -> bool {
         Request::media(st, settings).is_some()
@@ -171,166 +178,115 @@ impl Waveform {
         if !settings.timeline_waveform {
             return;
         }
-        let request = Request { path, stream, directory: settings.cache_dir() };
-        if let Some(job) = self.queue.iter_mut().find(|j| j.request == request) {
+        let request = Request { path, stream };
+        if let Some(job) = self.queue.find(&request.path, |job| job.request == request) {
             job.force |= force;
             return;
         }
-        if let Some(w) = &mut self.worker
-            && !w.stop.load(Ordering::Relaxed)
-            && w.job.request == request
-            && (!force || w.job.force || w.progress.generating.load(Ordering::Relaxed))
-        {
-            // An explicit request for work already running must survive a media change.
-            if !w.manual {
-                if self.queue.is_empty() {
-                    self.manual_done = 0;
-                }
-                w.manual = true;
-                self.queue_total.store(self.manual_done + self.queue.len() + 1, Ordering::Relaxed);
-            }
-            return;
-        }
-        if self.queue.is_empty() && !self.worker.as_ref().is_some_and(|w| w.manual && !w.stop.load(Ordering::Relaxed)) {
+        if self.queue.is_empty() && !self.manual_active() {
             self.manual_done = 0;
         }
-        self.queue.push_back(Job { request, force });
-        self.queue_total.store(
-            self.manual_done
-                + self.queue.len()
-                + usize::from(self.worker.as_ref().is_some_and(|w| w.manual && !w.stop.load(Ordering::Relaxed))),
-            Ordering::Relaxed,
-        );
+        match &mut self.active {
+            // Being done already. It now has to survive a media change.
+            Some(a)
+                if !a.worker.stopped()
+                    && a.job.request == request
+                    && (!force || a.job.force || a.progress.generating.load(Ordering::Relaxed)) =>
+            {
+                a.manual = true;
+            }
+            _ => self.queue.push(Job { request, force }),
+        }
+        self.update_total();
     }
     pub(super) fn has_generation(&self) -> bool {
-        self.worker.is_some() || !self.queue.is_empty()
+        self.active.is_some() || !self.queue.is_empty()
     }
     pub(super) fn retain_generation(&mut self, keep: impl Fn(&std::path::Path) -> bool) -> bool {
-        let before = self.queue.len();
-        self.queue.retain(|job| keep(&job.request.path));
-        let cancelled =
-            self.worker.as_ref().is_some_and(|w| !keep(&w.job.request.path) && !w.stop.swap(true, Ordering::Relaxed));
-        if cancelled || before != self.queue.len() {
-            self.queue_total.store(
-                self.manual_done
-                    + self.queue.len()
-                    + usize::from(self.worker.as_ref().is_some_and(|w| w.manual && !w.stop.load(Ordering::Relaxed))),
-                Ordering::Relaxed,
-            );
-        }
-        cancelled || before != self.queue.len()
+        let dropped = self.queue.retain(|job| keep(&job.request.path));
+        let cancelled = self.active.as_ref().is_some_and(|a| !keep(&a.job.request.path) && a.worker.stop());
+        self.update_total();
+        dropped || cancelled
     }
     pub(super) fn clear_pending(&mut self) {
-        self.worker = None;
+        self.active = None;
         self.queue.clear();
         self.manual_done = 0;
-        self.queue_total.store(0, Ordering::Relaxed);
+        self.update_total();
         self.attempted = true;
     }
     pub(super) fn take_maintenance(&mut self) -> bool {
         std::mem::take(&mut self.maintenance)
     }
     pub(super) fn progress(&self) -> Option<Activity> {
-        let w = self.worker.as_ref()?;
-        if w.stop.load(Ordering::Relaxed) {
+        let active = self.active.as_ref().filter(|a| !a.worker.stopped())?;
+        if !active.manual && !active.progress.generating.load(Ordering::Relaxed) {
             return None;
         }
-        if !w.manual && !w.progress.generating.load(Ordering::Relaxed) {
-            return None;
-        }
-        let name =
-            w.job.request.path.file_name().unwrap_or(w.job.request.path.as_os_str()).to_string_lossy().into_owned();
+        let path = &active.job.request.path;
         Some(Activity {
-            progress: w.progress.clone(),
-            name,
-            position: w.manual.then_some(self.manual_done + 1),
+            progress: active.progress.clone(),
+            name: path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+            position: active.manual.then_some(self.manual_done + 1),
             total: self.queue_total.clone(),
         })
     }
     pub(super) fn update(&mut self, player: &Player, settings: &Settings, fullscreen: bool) -> bool {
-        let directory = settings.cache_dir();
-        if !settings.timeline_waveform || self.directory.as_ref().is_some_and(|d| d != &directory) {
+        if !settings.timeline_waveform {
             self.clear_pending();
             self.reset();
-        }
-        self.directory = Some(directory);
-        if !settings.timeline_waveform {
             return false;
         }
         let media = player.with_state(|st| Request::media(st, settings));
         let wanted = player.with_state(|st| Request::wanted(st, settings, fullscreen));
         let mut changed = media != self.request;
         if changed {
-            if let Some(w) = &self.worker
-                && !w.manual
-            {
-                w.stop.store(true, Ordering::Relaxed);
-            }
-            self.peaks = None;
-            self.display_image.borrow_mut().invalidate();
-            self.attempted = false;
+            self.reset();
             self.request = media;
         }
-        if wanted.is_none()
-            && let Some(w) = &self.worker
-            && !w.manual
-            && !w.stop.swap(true, Ordering::Relaxed)
-        {
+        if wanted.is_none() && self.stop_automatic() {
             self.attempted = false;
             changed = true;
         }
-        if let Some(worker) = &self.worker {
-            match worker.result.try_recv() {
-                Ok(result) => {
-                    if !worker.stop.load(Ordering::Relaxed) {
-                        match result {
-                            Ok((request, peaks)) => {
-                                if self.request.as_ref() == Some(&request) {
-                                    self.peaks = Some(Arc::new(peaks));
-                                    self.display_image.borrow_mut().invalidate();
-                                    self.attempted = true;
-                                }
-                                self.maintenance = true;
-                            }
-                            Err(e) => log::debug!("waveform: {e}"),
-                        }
-                        if worker.manual {
-                            self.manual_done += 1;
-                        }
-                    } else {
-                        self.maintenance = true;
+        if let Some(active) = &self.active {
+            let result = match active.worker.poll() {
+                Poll::Result(result) => Some(result),
+                Poll::Ended => None,
+                Poll::Working => return changed || self.progress().is_some(),
+            };
+            if active.worker.stopped() {
+                self.maintenance = true;
+            } else {
+                // Only a new entry changes what is in the cache.
+                self.maintenance |= active.progress.generating.load(Ordering::Relaxed);
+                self.manual_done += usize::from(active.manual);
+                match result {
+                    Some(Ok((request, peaks))) if self.request.as_ref() == Some(&request) => {
+                        self.peaks = Some(Arc::new(peaks));
+                        self.display_image.borrow_mut().invalidate();
+                        self.attempted = true;
                     }
-                    self.worker = None;
-                    changed = true;
+                    Some(Err(e)) => log::debug!("waveform: {e}"),
+                    _ => {}
                 }
-                Err(TryRecvError::Disconnected) => {
-                    if worker.manual && !worker.stop.load(Ordering::Relaxed) {
-                        self.manual_done += 1;
-                    }
-                    self.worker = None;
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => return changed || self.progress().is_some(),
             }
+            self.active = None;
+            changed = true;
         }
         if player.with_state(|st| st.status == Status::Loading) {
             return changed;
         }
         let preferred = self.request.as_ref().and_then(|request| {
-            self.queue.iter().position(|job| &job.request == request).or_else(|| {
-                self.queue.iter().position(|job| {
-                    job.request.path == request.path
-                        && job.request.directory == request.directory
-                        && job.request.stream.is_none()
-                })
-            })
+            self.queue
+                .position(&request.path, |job| &job.request == request)
+                .or_else(|| self.queue.position(&request.path, |job| job.request.stream.is_none()))
         });
         let next = if let Some(job) = preferred.and_then(|i| self.queue.remove(i)) {
             Some((job, true))
         } else if !self.attempted && wanted.is_some() {
             wanted.map(|request| (Job { request, force: false }, false))
         } else {
-            self.queue.pop_front().map(|job| (job, true))
+            self.queue.remove(0).map(|job| (job, true))
         };
         if let Some((job, manual)) = next {
             if self.request.as_ref() == Some(&job.request) {
@@ -338,38 +294,26 @@ impl Waveform {
             }
             let work = job.clone();
             let cfg = settings.engine_config();
-            let stop = Arc::new(AtomicBool::new(false));
-            let cancel = stop.clone();
             let progress = Arc::new(Progress::default());
-            let progress_copy = progress.clone();
-            let (tx, result) = std::sync::mpsc::channel();
-            match std::thread::Builder::new().name("audio-waveform".into()).spawn(move || {
+            let report = progress.clone();
+            let worker = Worker::spawn("audio-waveform", move |out| {
                 super::background_priority::lower();
-                let output = (|| -> anyhow::Result<(Request, Peaks)> {
-                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "waveform generation cancelled");
-                    let mut request = work.request;
-                    let stream = request
-                        .stream
-                        .or_else(|| {
-                            crate::engine::probe::probe(&MediaSource::File(request.path.clone()), &cfg)
-                                .and_then(|p| p.audio_stream)
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("no audio stream"))?;
-                    request.stream = Some(stream);
-                    let peaks = waveform::load_or_generate(
-                        &request.path,
-                        &cfg,
-                        stream,
-                        &request.directory,
-                        work.force,
-                        &cancel,
-                        &progress_copy,
-                    )?;
-                    Ok((request, peaks))
-                })();
-                let _ = tx.send(output);
-            }) {
-                Ok(_) => self.worker = Some(Worker { job, manual, stop, progress, result }),
+                let analyze = || {
+                    let Job { request: Request { path, stream }, force } = work;
+                    let stream = match stream {
+                        Some(stream) => stream,
+                        None => crate::engine::probe::probe(&MediaSource::File(path.clone()), &cfg)
+                            .and_then(|p| p.audio_stream)
+                            .ok_or_else(|| anyhow::anyhow!("no audio stream"))?,
+                    };
+                    let peaks =
+                        waveform::load_or_generate(&path, &cfg, stream, cache_dir(), force, out.stop(), &report)?;
+                    Ok((Request { path, stream: Some(stream) }, peaks))
+                };
+                out.send(analyze());
+            });
+            match worker {
+                Ok(worker) => self.active = Some(Active { job, manual, progress, worker }),
                 Err(e) => {
                     log::debug!("could not start waveform worker: {e}");
                     if manual {
@@ -389,14 +333,12 @@ impl Waveform {
             return false;
         };
         let matches = |job: &Job| {
-            job.request.path == request.path
-                && job.request.directory == request.directory
-                && (job.request.stream.is_none() || job.request.stream == request.stream)
+            job.request.path == request.path && (job.request.stream.is_none() || job.request.stream == request.stream)
         };
         self.request.as_ref() != Some(&request)
             || !self.attempted
             || self.queue.iter().any(matches)
-            || self.worker.as_ref().is_some_and(|w| !w.stop.load(Ordering::Relaxed) && matches(&w.job))
+            || self.active.as_ref().is_some_and(|a| !a.worker.stopped() && matches(&a.job))
     }
     pub(super) fn take_retired_images(&self) -> Vec<ImageId> {
         std::mem::take(&mut self.display_image.borrow_mut().retired)
@@ -473,15 +415,13 @@ mod tests {
         let a = PathBuf::from("a.mp3");
         let b = PathBuf::from("b.mp3");
         state.enqueue(a.clone(), Some(0), &settings, false);
-        let job = state.queue.pop_front().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let (_tx, result) = std::sync::mpsc::channel();
-        state.worker =
-            Some(Worker { job, manual: true, stop: stop.clone(), progress: Arc::new(Progress::default()), result });
+        let job = state.queue.remove(0).unwrap();
+        let (worker, outlet) = Worker::pair();
+        state.active = Some(Active { job, manual: true, progress: Default::default(), worker });
         state.enqueue(b.clone(), Some(0), &settings, false);
         assert!(state.retain_generation(|p| p == b.as_path()));
-        assert!(stop.load(Ordering::Relaxed));
-        assert!(state.worker.is_some());
+        assert!(outlet.stopped());
+        assert!(state.active.is_some());
         assert!(state.progress().is_none());
         assert_eq!(state.queue_total.load(Ordering::Relaxed), 1);
         state.enqueue(a, Some(0), &settings, false);
@@ -499,10 +439,10 @@ mod tests {
         state.reset();
         assert_eq!(state.queue.len(), 2);
         assert_eq!(state.queue_total.load(Ordering::Relaxed), 2);
-        let first = state.queue.pop_front().unwrap();
+        let first = state.queue.remove(0).unwrap();
         assert_eq!(first.request.path, PathBuf::from("a.mp3"));
         assert!(first.force);
-        assert_eq!(state.queue.pop_front().unwrap().request.path, PathBuf::from("b.mp3"));
+        assert_eq!(state.queue.remove(0).unwrap().request.path, PathBuf::from("b.mp3"));
         state.clear_pending();
         assert!(state.queue.is_empty());
     }

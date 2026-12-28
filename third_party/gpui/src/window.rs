@@ -971,6 +971,8 @@ impl Window {
             window_decorations,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             tabbing_identifier,
+            restore_position,
+            session,
         } = options;
 
         let bounds = window_bounds
@@ -991,6 +993,8 @@ impl Window {
                 window_min_size,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
+                restore_position,
+                session,
             },
         )?;
 
@@ -4146,6 +4150,8 @@ impl Window {
     /// MavPlayer patch: hides the window from the desktop, taskbar included,
     /// or shows it again. It stays open meanwhile: its views, tasks and
     /// state carry on (Linux, Windows and macOS; elsewhere it does nothing).
+    /// It comes back maximized or fullscreen if it was, and in the same place
+    /// (on Wayland only with a session, see `WindowOptions::session`).
     pub fn set_window_visible(&self, visible: bool) {
         self.platform_window.set_visible(visible);
     }
@@ -4157,6 +4163,13 @@ impl Window {
     /// activated once it is mapped.
     pub fn activate_window_with_token(&self, token: &str) {
         self.platform_window.activate_with_token(token);
+    }
+
+    /// MavPlayer patch: what to pass as `WindowOptions::session` to have a
+    /// later window put where this one is. `None` until the compositor has
+    /// answered, and wherever there are no sessions.
+    pub fn session_id(&self) -> Option<String> {
+        self.platform_window.session_id()
     }
 
     /// Toggle full screen status on the current window at the platform level.

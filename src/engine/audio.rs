@@ -8,7 +8,7 @@ mod pw_out;
 use super::av::{self, Frame, ff};
 use super::decoder::{DecodeResult, Decoder};
 use super::filters::Graph;
-use super::sync::now;
+use super::sync::{Followed, now};
 use super::types::*;
 use super::{Controls, SessionCtx};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -867,42 +867,157 @@ fn out_layout_string(channels: u16) -> String {
     s
 }
 
+/// What a filter graph was built for.
 #[derive(PartialEq)]
 struct Key {
     rate: i32,
     fmt: c_int,
     layout: String,
-    fx_gen: u64,
-    speed: u64,
+    /// The version of the effects settings.
+    fx: u64,
+    speed: f64,
     /// Seeks start a new graph: filters with memory (tempo, normaliser,
     /// compressor) would otherwise play pre-seek audio under the new
     /// position, and atempo would keep counting time from the old one.
     serial: i32,
 }
 
+struct Chain {
+    key: Key,
+    graph: Graph,
+    /// Media time of the first sample that went in.
+    start: f64,
+}
+
+/// The filters between the decoder and the output's buffer: effects, speed
+/// and conversion to the device's format.
+struct Filters<'a> {
+    ctx: &'a SessionCtx,
+    stop: &'a AtomicBool,
+    out: OutFormat,
+    /// Converts to the output's format; the end of every chain.
+    convert: String,
+    chain: Option<Chain>,
+    filtered: Frame,
+}
+
+impl<'a> Filters<'a> {
+    fn new(ctx: &'a SessionCtx, stop: &'a AtomicBool, out: OutFormat) -> Self {
+        let layout = out_layout_string(out.channels);
+        let convert = format!("aformat=sample_fmts=flt:sample_rates={}:channel_layouts={layout}", out.rate);
+        Self { ctx, stop, out, convert, chain: None, filtered: Frame::new() }
+    }
+
+    /// Filters `frame`, which starts at `pts` (NaN if unknown), and queues
+    /// what comes out.
+    fn run(&mut self, frame: &mut Frame, pts: f64, fx: &Followed<AudioFx>, serial: i32) {
+        let raw = frame.raw();
+        let rate = raw.sample_rate.max(1);
+        let key = Key {
+            rate,
+            fmt: raw.format,
+            layout: layout_string(&raw.ch_layout),
+            fx: fx.version(),
+            speed: self.ctx.controls.speed(),
+            serial,
+        };
+        if self.chain.as_ref().is_none_or(|c| c.key != key) {
+            // Speed and effect changes mustn't drop audio.
+            self.finish(serial);
+            match self.build(&key, fx, raw.ch_layout.nb_channels) {
+                Ok(graph) => self.chain = Some(Chain { key, graph, start: if pts.is_finite() { pts } else { 0.0 } }),
+                Err(e) => {
+                    log::error!("audio conversion failed: {e}");
+                    return;
+                }
+            }
+        }
+        unsafe {
+            (*frame.0).pts = if pts.is_finite() { (pts * rate as f64).round() as i64 } else { av::NOPTS };
+        }
+        if let Some(chain) = &mut self.chain
+            && let Err(e) = chain.graph.push(frame)
+        {
+            log::debug!("{e}");
+        }
+        // The filters hold a reference, and work in place if it is the only one.
+        frame.unref();
+        self.queue_filtered();
+    }
+
+    /// Plays out what the filters still hold (tempo, normaliser) and drops
+    /// them. After a seek (to `serial`) that is from the old position: it is
+    /// dropped too.
+    fn finish(&mut self, serial: i32) {
+        if let Some(chain) = self.chain.as_mut().filter(|c| c.key.serial == serial) {
+            chain.graph.push_eof();
+            self.queue_filtered();
+        }
+        self.chain = None;
+    }
+
+    fn build(&self, key: &Key, fx: &AudioFx, channels: i32) -> anyhow::Result<Graph> {
+        let args = format!(
+            "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={2}",
+            key.rate,
+            av::sample_fmt_name(key.fmt),
+            key.layout
+        );
+        let mut chain = fx_chain(fx, channels);
+        chain.extend(atempo_chain(key.speed));
+        chain.push(self.convert.clone());
+        Graph::new("abuffer", &args, "abuffersink", &chain.join(","), 1).or_else(|e| {
+            log::warn!("audio filters failed ({e}); falling back to plain conversion");
+            Graph::new("abuffer", &args, "abuffersink", &self.convert, 1)
+        })
+    }
+
+    /// Moves what has come out of the filters to the output's buffer. Waits
+    /// while that is full.
+    fn queue_filtered(&mut self) {
+        let Some(Chain { key, graph, start }) = &mut self.chain else { return };
+        let channels = self.out.channels as usize;
+        let max_samples = self.out.rate as usize * channels / 4; // ~250 ms
+        let tb = graph.out_time_base();
+        while graph.pull(&mut self.filtered) {
+            // The graph ends in `aformat` for packed float in the output
+            // layout; anything else would make the read below run past the
+            // buffer.
+            let raw = self.filtered.raw();
+            if raw.ch_layout.nb_channels != channels as c_int
+                || raw.format != ff::AVSampleFormat::AV_SAMPLE_FMT_FLT as c_int
+                || raw.data[0].is_null()
+                || raw.nb_samples <= 0
+            {
+                self.filtered.unref();
+                continue;
+            }
+            let n = raw.nb_samples as usize * channels;
+            let data = unsafe { std::slice::from_raw_parts(raw.data[0] as *const f32, n) }.to_vec();
+            // atempo stamps output on its own timeline; map back to media time.
+            let out_pts = av::ts_to_secs(raw.pts, tb);
+            let pts = if out_pts.is_finite() { *start + (out_pts - *start) * key.speed } else { *start };
+            self.filtered.unref();
+            let chunk = Chunk { data, pos: 0, pts, speed: key.speed, serial: key.serial };
+            if !self.ctx.abuf.push(chunk, max_samples, self.stop, || self.ctx.aq.serial()) {
+                return;
+            }
+        }
+    }
+}
+
 pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, tb: ff::AVRational, out: OutFormat, stop: Arc<AtomicBool>) {
     let mut frame = Frame::new();
-    let mut filtered = Frame::new();
-    let mut graph: Option<(Key, Graph, f64)> = None;
+    let mut filters = Filters::new(&ctx, &stop, out);
+    let mut fx = ctx.controls.audio_fx.follow();
+    // Where the next frame starts, for one without a timestamp.
     let mut next_pts = f64::NAN;
-    let out_layout = out_layout_string(out.channels);
-    let max_samples = (out.rate as usize * out.channels as usize) / 4; // ~250 ms
-    let aq = ctx.aq.clone();
 
     while ctx.alive() && !stop.load(Ordering::Acquire) {
-        let res = dec.decode(&mut frame);
-        let serial = dec.pkt_serial;
-        match res {
+        match dec.decode(&mut frame) {
             DecodeResult::Aborted => break,
             DecodeResult::Eof => {
-                // Drain samples held by the filters (tempo, normaliser).
-                if let Some((_, g, start)) = graph.as_mut() {
-                    g.push_eof();
-                    let start = *start;
-                    let speed = ctx.controls.speed();
-                    drain(&ctx, g, &mut filtered, start, speed, serial, out.channels, max_samples, &stop, &aq);
-                }
-                graph = None;
+                filters.finish(dec.pkt_serial);
                 ctx.audio_finished.store(dec.finished, Ordering::Release);
                 ctx.wake_demuxer();
                 continue;
@@ -910,111 +1025,19 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, tb: ff::AVRational, o
             DecodeResult::Frame => {}
             DecodeResult::Restart => continue, // only video decoders use the GPU
         }
-        let rate = frame.raw().sample_rate.max(1);
-        let n = frame.nb_samples();
+        let serial = dec.pkt_serial;
         let mut pts = av::ts_to_secs(frame.raw().pts, tb);
         if !pts.is_finite() {
             pts = next_pts;
         }
-        let dur = n as f64 / rate as f64;
-        next_pts = if pts.is_finite() { pts + dur } else { f64::NAN };
-
-        if let Some(t) = *ctx.seek_target.lock()
-            && t.audio == serial
-            && pts.is_finite()
-            && pts + dur < t.pts
-        {
-            frame.unref();
-            continue;
-        }
-
-        let speed = ctx.controls.speed();
-        let (fx_gen, fx) = ctx.controls.audio_fx.lock().clone();
-        let layout = layout_string(&frame.raw().ch_layout);
-        let key = Key { rate, fmt: frame.format(), layout: layout.clone(), fx_gen, speed: speed.to_bits(), serial };
-        if graph.as_ref().map(|(k, _, _)| k != &key).unwrap_or(true) {
-            // Flush the old graph's tail so speed/effect changes don't drop
-            // audio. After a seek its tail is from the old position: drop it.
-            if let Some((_, g, start)) = graph.as_mut().filter(|(k, _, _)| k.serial == serial) {
-                g.push_eof();
-                let (start, old_speed) = (*start, f64::from_bits(graph.as_ref().unwrap().0.speed));
-                let g = &mut graph.as_mut().unwrap().1;
-                drain(&ctx, g, &mut filtered, start, old_speed, serial, out.channels, max_samples, &stop, &aq);
-            }
-            let mut chain = fx_chain(&fx, frame.raw().ch_layout.nb_channels);
-            chain.extend(atempo_chain(speed));
-            chain.push(format!("aformat=sample_fmts=flt:sample_rates={}:channel_layouts={}", out.rate, out_layout));
-            let args = format!(
-                "time_base=1/{rate}:sample_rate={rate}:sample_fmt={}:channel_layout={}",
-                av::sample_fmt_name(frame.format()),
-                layout
-            );
-            match Graph::new("abuffer", &args, "abuffersink", &chain.join(","), 1) {
-                Ok(g) => graph = Some((key, g, if pts.is_finite() { pts } else { 0.0 })),
-                Err(e) => {
-                    log::warn!("audio filters failed ({e}); falling back to plain conversion");
-                    let chain =
-                        format!("aformat=sample_fmts=flt:sample_rates={}:channel_layouts={}", out.rate, out_layout);
-                    match Graph::new("abuffer", &args, "abuffersink", &chain, 1) {
-                        Ok(g) => graph = Some((key, g, if pts.is_finite() { pts } else { 0.0 })),
-                        Err(e) => {
-                            log::error!("audio conversion failed: {e}");
-                            frame.unref();
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let (_, g, start) = graph.as_mut().unwrap();
-        let start = *start;
-        unsafe {
-            (*frame.0).pts = if pts.is_finite() { (pts * rate as f64).round() as i64 } else { av::NOPTS };
-        }
-        if let Err(e) = g.push(&mut frame) {
-            log::debug!("{e}");
+        next_pts = pts + frame.nb_samples() as f64 / frame.raw().sample_rate.max(1) as f64;
+        // An exact seek plays from its target on. (Never true for NaN.)
+        let skip = next_pts < dec.queue.from();
+        if !skip {
+            fx.refresh(&ctx.controls.audio_fx);
+            filters.run(&mut frame, pts, &fx, serial);
         }
         frame.unref();
-        drain(&ctx, g, &mut filtered, start, speed, serial, out.channels, max_samples, &stop, &aq);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain(
-    ctx: &SessionCtx,
-    g: &mut Graph,
-    filtered: &mut Frame,
-    start: f64,
-    speed: f64,
-    serial: i32,
-    channels: u16,
-    max_samples: usize,
-    stop: &AtomicBool,
-    aq: &super::sync::PacketQueue,
-) {
-    let otb = g.out_time_base();
-    while g.pull(filtered) {
-        // The graph ends in `aformat` for packed float in the output layout;
-        // anything else would make the read below run past the buffer.
-        let raw = filtered.raw();
-        if raw.ch_layout.nb_channels != channels as c_int
-            || raw.format != ff::AVSampleFormat::AV_SAMPLE_FMT_FLT as c_int
-            || raw.data[0].is_null()
-            || raw.nb_samples <= 0
-        {
-            filtered.unref();
-            continue;
-        }
-        let n = filtered.nb_samples() as usize * channels as usize;
-        let out_pts = av::ts_to_secs(filtered.raw().pts, otb);
-        // atempo stamps output on its own timeline; map back to media time.
-        let media_pts = if out_pts.is_finite() { start + (out_pts - start) * speed } else { start };
-        let data = unsafe { std::slice::from_raw_parts((*filtered.0).data[0] as *const f32, n) }.to_vec();
-        filtered.unref();
-        let chunk = Chunk { data, pos: 0, pts: media_pts, speed, serial };
-        if !ctx.abuf.push(chunk, max_samples, stop, || aq.serial()) {
-            return;
-        }
     }
 }
 

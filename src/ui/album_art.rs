@@ -3,54 +3,39 @@
 //! in the thumbnail cache folder and pruned with it), and the ones shown
 //! lately are kept in memory.
 use super::thumbnails::Preview;
+use super::worker::{Reader, Waker};
 use crate::engine::{MediaSource, cover, thumbnails::Thumbnail};
 use crate::playlist::PlaylistItem;
+use crate::settings::cache_dir;
 use gpui::ImageId;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, TryRecvError},
-    },
 };
 
 /// Covers are stored at twice the playlist's picture height, for HiDPI screens.
 const SIZE: u32 = 96;
 /// Covers kept in memory, so scrolling back doesn't read them again.
 const KEEP: usize = 256;
-/// A row asked for its cover within this many list renders is still on screen.
-/// (`uniform_list` also renders row 0 alone to measure it, so one call isn't
-/// the whole screen.)
-const RECENT: u64 = 8;
 
-struct Worker {
-    results: Receiver<(PathBuf, Option<Thumbnail>)>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-#[derive(Default)]
 pub(super) struct AlbumArt {
-    /// Counts `note_visible` calls; rows are stamped with it.
+    /// The files of the rows on screen and near it, most wanted first.
+    rows: Vec<PathBuf>,
+    /// Counts the times `rows` was set; covers are stamped with it.
     clock: u64,
     /// The cover (`None`: the file has none, and neither has its folder) and
-    /// when a row last showed it.
+    /// when a row last wanted it.
     covers: HashMap<PathBuf, (Option<Preview>, u64)>,
-    /// Rows waiting for their cover, and when they asked.
-    wanted: HashMap<PathBuf, u64>,
-    worker: Option<Worker>,
-    /// A worker finished, so the disk cache may have grown.
+    reader: Reader<PathBuf, Option<Thumbnail>>,
+    /// Covers were read, so the disk cache may have grown.
     finished: bool,
 }
 
 impl AlbumArt {
+    pub(super) fn new(waker: Waker) -> Self {
+        Self { rows: Vec::new(), clock: 0, covers: HashMap::new(), reader: Reader::new(waker), finished: false }
+    }
+
     /// The file a music row's cover would come from.
     pub(super) fn path(item: &PlaylistItem) -> Option<&Path> {
         match &item.source {
@@ -63,17 +48,15 @@ impl AlbumArt {
         self.covers.get(path).and_then(|(cover, _)| cover.as_ref())
     }
 
-    /// The music rows the playlist is drawing. Returns covers to free.
-    pub(super) fn note_visible(&mut self, rows: Vec<PathBuf>) -> Vec<ImageId> {
+    /// The music rows on screen, then those near it. Returns covers to free.
+    pub(super) fn set_rows(&mut self, rows: Vec<PathBuf>) -> Vec<ImageId> {
         self.clock += 1;
-        for path in rows {
-            match self.covers.get_mut(&path) {
-                Some((_, seen)) => *seen = self.clock,
-                None => {
-                    self.wanted.insert(path, self.clock);
-                }
+        for path in &rows {
+            if let Some((_, seen)) = self.covers.get_mut(path) {
+                *seen = self.clock;
             }
         }
+        self.rows = rows;
         let mut retired = Vec::new();
         if self.covers.len() > KEEP {
             let mut by_age: Vec<(u64, PathBuf)> = self.covers.iter().map(|(p, (_, seen))| (*seen, p.clone())).collect();
@@ -87,16 +70,25 @@ impl AlbumArt {
         retired
     }
 
+    fn missing(&self) -> impl Iterator<Item = &PathBuf> {
+        self.rows.iter().filter(|path| !self.covers.contains_key(*path))
+    }
+
+    /// Whether rows wait for a cover.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.missing().next().is_some()
+    }
+
     /// Stops reading covers (the disk cache is being cleared). Rows still on
     /// screen ask again.
     pub(super) fn cancel(&mut self) {
-        self.worker = None;
+        self.reader.cancel();
     }
 
     /// Forgets every cover (the setting was turned off). Returns covers to free.
     pub(super) fn clear(&mut self) -> Vec<ImageId> {
-        self.worker = None;
-        self.wanted.clear();
+        self.reader.cancel();
+        self.rows.clear();
         self.covers.drain().filter_map(|(_, (cover, _))| cover.map(|p| p.image.id)).collect()
     }
 
@@ -105,73 +97,31 @@ impl AlbumArt {
         std::mem::take(&mut self.finished)
     }
 
-    /// Takes in finished covers and starts reading the ones rows are waiting
-    /// for (`directory`: the cache folder). Returns whether a row's picture
-    /// changed.
-    pub(super) fn update(&mut self, shown: bool, directory: &Path) -> bool {
+    /// Takes in the covers read, and has the ones rows wait for read. Returns
+    /// whether a row's picture changed.
+    pub(super) fn update(&mut self, shown: bool) -> bool {
         if !shown {
-            self.worker = None;
-            self.wanted.clear();
+            self.reader.cancel();
+            self.rows.clear();
             return false;
         }
         let mut changed = false;
-        if let Some(worker) = &self.worker {
-            loop {
-                match worker.results.try_recv() {
-                    Ok((path, image)) => {
-                        changed |= image.is_some();
-                        self.wanted.remove(&path);
-                        let cover = image.map(|t| Preview::from_bgra(to_bgra(t)));
-                        self.covers.insert(path, (cover, self.clock));
-                    }
-                    Err(TryRecvError::Empty) => return changed,
-                    Err(TryRecvError::Disconnected) => break,
-                }
-            }
-            self.worker = None;
+        for (path, image) in self.reader.take() {
+            changed |= image.is_some();
             self.finished = true;
+            self.covers.insert(path, (image.map(Preview::from_bgra), self.clock));
         }
-        // Rows scrolled away before their turn don't need a cover any more.
-        let since = self.clock.saturating_sub(RECENT);
-        self.wanted.retain(|_, asked| *asked >= since);
-        if self.wanted.is_empty() {
-            return changed;
-        }
-        let mut missing: Vec<(u64, PathBuf)> = self.wanted.iter().map(|(p, asked)| (*asked, p.clone())).collect();
-        // Most recently asked first: what is on screen now.
-        missing.sort_unstable_by(|a, b| b.cmp(a));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, results) = std::sync::mpsc::channel();
-        let flag = stop.clone();
-        let directory = directory.to_path_buf();
-        let spawned = std::thread::Builder::new().name("album-art".into()).spawn(move || {
+        let missing = self.missing().cloned().collect();
+        self.reader.want("album-art", missing, || {
             // Tracks of one album share a folder: look for its cover image once.
             let mut folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-            for (_, path) in missing {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
+            move |path, stop| {
                 let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
                 let folder = folders.entry(dir.clone()).or_insert_with(|| cover::folder_cover(&dir));
-                let image = cover::cached_album_art(&path, folder.as_deref(), SIZE, &directory, &flag)
-                    .map(|image| Thumbnail { time: 0.0, image });
-                if tx.send((path, image)).is_err() {
-                    break;
-                }
+                cover::cached_album_art(path, folder.as_deref(), SIZE, cache_dir(), stop)
+                    .map(|image| Thumbnail { time: 0.0, image }.into_bgra())
             }
         });
-        match spawned {
-            Ok(_) => self.worker = Some(Worker { results, stop }),
-            Err(err) => log::debug!("could not start the album art reader: {err}"),
-        }
         changed
     }
-}
-
-fn to_bgra(mut thumb: Thumbnail) -> Thumbnail {
-    let pixels: &mut [u8] = thumb.image.as_mut();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    thumb
 }

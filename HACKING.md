@@ -226,7 +226,8 @@ src/
   main.rs            CLI parsing, logger, GPUI app and window setup
   settings.rs        Settings (settings.json) and resume positions (resume.json)
   playlist.rs        Playlist model, file-type lists, M3U/PLS, argument parsing
-  icons.rs           Icon enum; desktop icon-theme lookup; bundled Papirus fallback
+  icons.rs           Desktop icon-theme lookup; bundled Papirus fallback
+  icon_table.rs      Every icon: its name in code and its freedesktop name (also read by build.rs)
   integration.rs     Linux .desktop integration (AppImage, Wayland window icon)
   font_prefetch.rs   Linux: warms GPUI's system-font scan in parallel (cold-start speed)
   engine/            Playback engine; no UI code
@@ -259,13 +260,22 @@ audio.rs:   output callback pulls samples and drives the master clock: native
   these wrappers.
 - **`sync.rs`**: `PacketQueue` and `FrameQueue`, and `Clock`. Every queue item
   carries a *serial*; a seek increments it, so stale data is recognised and
-  dropped everywhere without locks between stages.
+  dropped everywhere without locks between stages. Also `Versioned` settings
+  (decoder threads keep a `Followed` copy that costs one atomic load per frame
+  to keep current) and small shared values (`AtomicF64`, `AtomicSize`).
 - **`demux.rs`**: opens inputs (files, URLs with reconnect options, DVDs through
   FFmpeg's `dvdvideo` demuxer), picks tracks by language preference, and runs the
-  read loop: seeks, track switches, pause, back-pressure, EOF.
+  read loop (`Demuxer::step`): seeks, track switches, pause, back-pressure, EOF.
+- **`seek.rs`**: the seeks asked for and under way. The newest one starts once
+  the one before has a picture on screen, so dragging the progress bar shows
+  exact pictures as fast as they can be decoded.
+- **`tracks.rs`**: the decoder threads of the tracks being played
+  (`Components`): starting, switching, draining and stopping them, for both
+  `demux.rs` and `nav.rs`.
 - **`decoder.rs`**: opens codecs, including hardware decoding through a
   `get_format` callback with software fallback, and runs the send/receive loop.
-  Hardware devices (CUDA, VAAPI, …) are shared by every decoder, since opening
+  Hardware devices (CUDA, VAAPI, …) are shared by every decoder
+  (`gpu_device.rs`), since opening
   one takes 100–500 ms. One is opened in the background as soon as a file turns
   out to have a video stream (`demux::open_input`, while the streams are
   probed), and closed again once no decoder has used it for 30 seconds: a CUDA
@@ -296,6 +306,11 @@ audio.rs:   output callback pulls samples and drives the master clock: native
   CDs and `.cue` images; `read_disc` tells them apart for the Open Disc dialog)
   and DVD title probing, plus quick metadata probes for playlist entries.
 - **`nav.rs` / `spu.rs`**: DVDs with their menus (see below).
+- **`thumbnails.rs`, `waveform.rs`, `cover.rs`**: pictures of a file for the
+  timeline and the playlist. `disk_cache.rs` is what their caches on disk share:
+  keys (path, size, modification time), "last used", limits and cleaning up.
+- **`tests.rs`**: plays small videos the tests write themselves through the
+  whole engine, without a window or a sound card.
 - **`cdda.rs`**: audio CDs (see below).
 
 **DVD menus.** `dvd://` with no title (`MediaSource::Dvd { title: 0 }`) is
@@ -307,7 +322,7 @@ through a custom AVIOContext (`av::custom_io_context`).
 
 - Playback is split into *segments*: one per menu domain, VTS or title.
   libdvdnav's events (still frame, wait, VTS or title change, hop, stop) end
-  the read with EOF, and `nav::play_segment` handles them: a still or a wait
+  the read with EOF, and `nav::SegmentPlayer` handles them: a still or a wait
   drains the decoders and holds the last picture; a jump flushes them. Each
   segment gets its own `FormatCtx` whose streams are described by the disc's IFO
   attributes, so the UI's track lists show the disc's languages, and decoders
@@ -380,7 +395,9 @@ files:
 | File | Contents |
 | --- | --- |
 | `player.rs` | `PlayerView` struct, engine plumbing (wake loop, 200 ms tick), opening media, playlist logic, action handlers (`register_actions`) |
-| `render.rs` | `impl Render`: video canvas, subtitles, OSD, seek bar, control bar, playlist panel, titlebar for client-side decorations |
+| `render.rs` | `impl Render`: video canvas, OSD, seek bar, control bar, titlebar for client-side decorations |
+| `playlist_panel.rs` | The playlist beside the video: header, rows, drag and drop, previews, its menus |
+| `subtitles.rs` | Subtitles over the picture; `subtitle_bitmap.rs` draws outlined text, `subtitle_fonts.rs` finds the fonts |
 | `menus.rs` | Contents of the menu bar menus, context menu and control-bar popups |
 | `menu.rs` | The in-window popup menu widget (`MenuItem`, submenus) |
 | `preferences.rs` | The Preferences pages (`Page`), one function each |
@@ -392,6 +409,9 @@ files:
 | `theme.rs` | Light/dark palettes |
 | `widgets.rs` | Small helpers: `icon()`, tooltips, the draggable `scrollbar()`, time formatting/parsing |
 | `text_input.rs` | Single-line text field |
+| `fields.rs` | Every text field there is (`Field`) and what Enter, Escape and typing do in each |
+| `finds.rs` | Looking for media to open or add (searching folders, reading playlists) off the UI thread, used in the order it was asked for |
+| `worker.rs` | Background threads that hand results to the UI (`Worker`, `JobQueue`): thumbnails, waveforms, covers. `Reader` reads what playlist rows show, a few rows ahead of scrolling |
 
 Video frames reach GPUI as `RenderImage`s. Old textures are released a few frames
 later with `window.drop_image`, because GPUI frees atlas textures immediately.
@@ -482,10 +502,14 @@ before (hand-over or quit).
    `toggle_row`, `choice`, `stepper` or `input_box` helpers. These save and apply the change
    for you.
 
+**Add a text field**
+Add a variant to `Field` in `ui/fields.rs` (the compiler then asks for its
+placeholder and what Enter does), and show it with `input_box(Field::…)`.
+
 **Add a video or audio filter**
 Extend `build_chain` in `engine/video.rs` or `fx_chain` in `engine/audio.rs` with
 the libavfilter string, and add the setting to `VideoAdjust` / `AudioFx` in
-`engine/types.rs`. The decoder threads compare a settings generation counter and
+`engine/types.rs`. The decoder threads see the change (`Versioned`) and
 rebuild the graph automatically. Use `av::filter_available("name")` for filters
 an FFmpeg build might lack.
 
@@ -499,9 +523,10 @@ and commit in `third_party/shaders/README.md`, and add its license text to
 first: libplacebo rejects some mpv-only features.
 
 **Add an icon**
-Add a variant to `Icon` in `icons.rs` with its freedesktop name, and add the
-Papirus `*-symbolic.svg` name to `ICONS` in `build.rs`. On Linux the user's
-icon theme is tried first, and the bundled Papirus icon is the fallback.
+Add a line to `src/icon_table.rs`: its name in code and its freedesktop name.
+`build.rs` reads the same list to compile in the Papirus icon, and fails if there
+is none. On Linux the user's icon theme is tried first, and the bundled Papirus
+icon is the fallback.
 
 **Support another file type**
 Add the extension to `VIDEO_EXTS` / `AUDIO_EXTS` in `playlist.rs`, its MIME type

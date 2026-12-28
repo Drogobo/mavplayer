@@ -1,9 +1,10 @@
 //! Lazy system font metadata and bundled Open Sans Variable fallback.
 //! Only the first subtitle or font Preferences access initializes the fontdb catalog.
 
-use super::super::player::PlayerView;
+use super::player::PlayerView;
 use crate::settings::{BUNDLED_SUB_FONT_FAMILY, DEFAULT_SUB_FONT_FAMILY};
 use gpui::Context;
+use std::collections::HashMap;
 use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -21,8 +22,9 @@ pub(crate) enum DefaultFontSource {
 
 struct FontCatalog {
     db: fontdb::Database,
-    /// Names gathered before the bundled font was added.
-    system_names: std::collections::HashSet<String>,
+    /// The families installed (gathered before the bundled font was added):
+    /// lower case → as it is registered with fontdb, which GPUI expects.
+    system_families: HashMap<String, String>,
 }
 
 fn catalog() -> &'static FontCatalog {
@@ -30,29 +32,34 @@ fn catalog() -> &'static FontCatalog {
     DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        let names = db.faces().flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase())).collect();
+        let mut system_families = HashMap::new();
+        for (name, _) in db.faces().flat_map(|face| &face.families) {
+            system_families.entry(name.to_lowercase()).or_insert_with(|| name.clone());
+        }
         db.load_font_data(EMBEDDED_SUB_FONT.to_vec());
-        FontCatalog { db, system_names: names }
+        FontCatalog { db, system_families }
     })
 }
 
-fn system_has(family: &str) -> bool {
-    catalog().system_names.contains(&family.trim().to_lowercase())
+/// Every installed font and the bundled one, for the subtitle rasterizer.
+/// (Scanning them again would take as long as the first time.)
+pub(super) fn database() -> fontdb::Database {
+    catalog().db.clone()
 }
 
-/// The spelling registered with fontdb (and expected by GPUI), rather than
-/// the possibly differently cased name typed by the user.
-fn canonical_system_family(requested: &str) -> Option<String> {
-    let requested = requested.trim();
-    if !system_has(requested) {
-        return None;
-    }
-    catalog()
-        .db
-        .faces()
-        .flat_map(|face| face.families.iter())
-        .find(|(name, _)| name.eq_ignore_ascii_case(requested))
-        .map(|(name, _)| name.clone())
+/// Reads the font catalog now, off the UI thread, rather than when the first
+/// subtitle needs it.
+pub(super) fn preload() {
+    catalog();
+}
+
+/// The installed family with this name, spelled as it is registered.
+fn system_family(requested: &str) -> Option<&'static str> {
+    catalog().system_families.get(&requested.trim().to_lowercase()).map(String::as_str)
+}
+
+fn system_has(family: &str) -> bool {
+    system_family(family).is_some()
 }
 
 fn ensure_bundled(cx: &mut Context<PlayerView>) -> bool {
@@ -74,7 +81,7 @@ fn ensure_bundled(cx: &mut Context<PlayerView>) -> bool {
 
 /// Availability must come from the fontdb system snapshot, not GPUI's
 /// resolve_font(), which can silently substitute a fallback on Windows.
-pub(super) fn has_family(family: &str, _cx: &mut Context<PlayerView>) -> bool {
+pub(super) fn has_family(family: &str) -> bool {
     system_has(family) || family.trim().eq_ignore_ascii_case(BUNDLED_SUB_FONT_FAMILY)
 }
 
@@ -91,15 +98,15 @@ pub(super) fn default_font_source(cx: &mut Context<PlayerView>) -> DefaultFontSo
 pub(super) fn resolve_family(requested: &str, cx: &mut Context<PlayerView>) -> String {
     let requested = requested.trim();
     if !requested.is_empty() {
-        if let Some(family) = canonical_system_family(requested) {
-            return family;
+        if let Some(family) = system_family(requested) {
+            return family.to_owned();
         }
         if requested.eq_ignore_ascii_case(BUNDLED_SUB_FONT_FAMILY) && ensure_bundled(cx) {
             return BUNDLED_SUB_FONT_FAMILY.to_owned();
         }
     }
-    if let Some(family) = canonical_system_family(DEFAULT_SUB_FONT_FAMILY) {
-        return family;
+    if let Some(family) = system_family(DEFAULT_SUB_FONT_FAMILY) {
+        return family.to_owned();
     }
     let _ = ensure_bundled(cx);
     BUNDLED_SUB_FONT_FAMILY.to_owned()

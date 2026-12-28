@@ -1,38 +1,30 @@
 //! Independent audio analysis for local, seekable media. The envelope is
 //! measured before playback effects, gain, speed changes and audio delay.
 use super::av::{self, Frame, Packet, ff};
+use super::disk_cache::{self, SourceId, WAVEFORMS};
 use super::filters::Graph;
 use super::{EngineConfig, MediaSource};
-use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use serde::Serialize;
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const BINS: usize = 4096;
-pub const MAGIC: &[u8; 8] = b"MAVWAV01";
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 pub type Peaks = Vec<[i16; 2]>;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct Key {
-    path: PathBuf,
-    size: u64,
-    modified: SystemTime,
+    #[serde(flatten)]
+    source: SourceId,
     stream: usize,
 }
 impl Key {
     fn new(path: &Path, stream: usize) -> anyhow::Result<Self> {
-        let path = path.canonicalize()?;
-        let meta = path.metadata()?;
-        anyhow::ensure!(meta.is_file(), "not a regular file");
-        Ok(Self { path, size: meta.len(), modified: meta.modified()?, stream })
+        Ok(Self { source: SourceId::of(path)?, stream })
     }
     fn file(&self, directory: &Path) -> anyhow::Result<PathBuf> {
-        let bytes = serde_json::to_vec(self)?;
-        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-        Ok(directory.join("waveform-v1").join(format!("{hash:016x}.bin")))
+        Ok(WAVEFORMS.file(directory, &serde_json::to_vec(self)?))
     }
 }
 
@@ -59,12 +51,8 @@ pub fn load_or_generate(
     cancelled(stop)?;
     let key = Key::new(path, stream)?;
     let file = key.file(directory)?;
-    if !force && let Ok(peaks) = load(&file, &key) {
+    if !force && let Ok(peaks) = load_cached(path, stream, directory) {
         cancelled(stop)?;
-        anyhow::ensure!(Key::new(path, stream)? == key, "audio source changed");
-        if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
-            let _ = handle.set_modified(SystemTime::now());
-        }
         return Ok(peaks);
     }
     progress.generating.store(true, Ordering::Relaxed);
@@ -82,8 +70,10 @@ pub fn load_or_generate(
 /// Load a validated cached waveform without decoding the media.
 pub fn load_cached(path: &Path, stream: usize, directory: &Path) -> anyhow::Result<Peaks> {
     let key = Key::new(path, stream)?;
-    let peaks = load(&key.file(directory)?, &key)?;
+    let file = key.file(directory)?;
+    let peaks = load(&file, &key)?;
     anyhow::ensure!(Key::new(path, stream)? == key, "source changed during waveform cache read");
+    disk_cache::touch(&file);
     Ok(peaks)
 }
 
@@ -91,7 +81,7 @@ fn load(file: &Path, key: &Key) -> anyhow::Result<Peaks> {
     let mut r = fs::File::open(file)?;
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
-    anyhow::ensure!(&magic == MAGIC, "invalid waveform format");
+    anyhow::ensure!(&magic == WAVEFORMS.magic, "invalid waveform format");
     let mut len = [0; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -101,7 +91,7 @@ fn load(file: &Path, key: &Key) -> anyhow::Result<Peaks> {
     );
     let mut meta = vec![0; len];
     r.read_exact(&mut meta)?;
-    anyhow::ensure!(&serde_json::from_slice::<Key>(&meta)? == key, "stale waveform");
+    anyhow::ensure!(meta == serde_json::to_vec(key)?, "stale waveform");
     let mut data = vec![0; BINS * 4];
     r.read_exact(&mut data)?;
     let peaks: Peaks = data
@@ -115,31 +105,17 @@ fn load(file: &Path, key: &Key) -> anyhow::Result<Peaks> {
 }
 
 fn save(file: &Path, key: &Key, peaks: &Peaks, stop: &AtomicBool) -> anyhow::Result<()> {
-    let _guard = super::thumbnails::cache::CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    cancelled(stop)?;
-    let parent = file.parent().ok_or_else(|| anyhow::anyhow!("invalid waveform path"))?;
-    super::thumbnails::cache::create_private_dir(parent)?;
-    let temp = parent.join(format!(".tmp-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)));
-    let mut w = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    let result = (|| -> anyhow::Result<()> {
+    disk_cache::publish(file, stop, |w| {
         let meta = serde_json::to_vec(key)?;
-        w.write_all(MAGIC)?;
+        w.write_all(WAVEFORMS.magic)?;
         w.write_all(&u32::try_from(meta.len())?.to_le_bytes())?;
         w.write_all(&meta)?;
-        // One write, not two small ones for each of the 4096 bins.
-        let data: Vec<u8> = peaks.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        w.write_all(&data)?;
-        w.flush()?;
-        drop(w);
-        cancelled(stop)?;
-        anyhow::ensure!(Key::new(&key.path, key.stream)? == *key, "audio source changed during generation");
-        fs::rename(&temp, file)?;
+        for value in peaks.iter().flatten() {
+            w.write_all(&value.to_le_bytes())?;
+        }
+        anyhow::ensure!(Key::new(&key.source.path.0, key.stream)? == *key, "audio source changed during generation");
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    })
 }
 
 struct Envelope {
@@ -356,27 +332,19 @@ mod tests {
     }
     #[test]
     fn waveform_cache_rejects_changed_media() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "mav-wave-test-{}-{}",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root)?;
-        let result = (|| -> anyhow::Result<()> {
+        super::disk_cache::tests::in_scratch(|root| {
             let path = root.join("audio.wav");
             fs::write(&path, b"audio")?;
             let key = Key::new(&path, 0)?;
-            let file = key.file(&root)?;
+            let file = key.file(root)?;
             let peaks = vec![[-1234, 2345]; BINS];
             save(&file, &key, &peaks, &AtomicBool::new(false))?;
             assert_eq!(load(&file, &key)?, peaks);
-            assert_eq!(load_cached(&path, 0, &root)?, peaks);
+            assert_eq!(load_cached(&path, 0, root)?, peaks);
             fs::write(&path, b"changed audio")?;
             assert!(load(&file, &Key::new(&path, 0)?).is_err());
-            assert!(load_cached(&path, 0, &root).is_err());
+            assert!(load_cached(&path, 0, root).is_err());
             Ok(())
-        })();
-        let _ = fs::remove_dir_all(root);
-        result
+        })
     }
 }

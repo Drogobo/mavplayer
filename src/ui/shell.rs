@@ -32,12 +32,12 @@
 use super::player::{Boot, PlayerView};
 use super::tray::{Tray, TrayEvent, TrayState};
 use crate::playlist::Opened;
-use crate::settings::Settings;
+use crate::settings::{Settings, WindowState};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui::{
-    App, AppContext, Bounds, Global, TitlebarOptions, WindowBounds, WindowDecorations, WindowHandle, WindowOptions, px,
-    size,
+    App, AppContext, Bounds, Global, TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowHandle,
+    WindowOptions, point, px, size,
 };
 
 /// Something for the shell to act on, from outside the window.
@@ -162,30 +162,58 @@ pub fn quit(cx: &mut App) {
     cx.quit();
 }
 
-/// Opens the player window for `boot`. Returns false if it couldn't.
+/// Opens the player window for `boot`, as the last one was left. Returns false
+/// if it couldn't.
 fn open_window(boot: Boot, fullscreen: bool, cx: &mut App) -> bool {
-    let fullscreen = fullscreen || boot.settings.start_fullscreen;
-    let (w, h) = boot.settings.window_size.unwrap_or((960.0, 600.0));
+    // Later windows are only as large: they would cover the first one.
+    let last = if boot.primary {
+        boot.settings.window.clone()
+    } else {
+        WindowState { size: boot.settings.window.size, ..Default::default() }
+    };
+    let fullscreen = fullscreen || boot.settings.start_fullscreen || last.fullscreen;
+    let (w, h) = last.size.unwrap_or((960.0, 600.0));
     // Wide enough for every control chosen for the bottom bar. (GPUI can't
     // change it later; the bar leaves controls out if it must.)
     let min_w = super::bar::min_window_width(&boot.settings.bar_controls);
-    let bounds = Bounds::centered(None, size(px(w.max(480.0).max(min_w)), px(h.max(320.0))), cx);
+    let size = size(px(w.max(480.0).max(min_w)), px(h.max(320.0)));
+    // Where it was, unless that screen is gone.
+    let place = last.position.and_then(|(x, y)| {
+        let bounds = Bounds::new(point(px(x), px(y)), size);
+        let display = cx.displays().into_iter().find(|d| d.bounds().contains(&bounds.center()))?;
+        Some((bounds, display.id()))
+    });
+    let bounds = place.map_or_else(|| Bounds::centered(None, size, cx), |(bounds, _)| bounds);
     let options = WindowOptions {
-        window_bounds: Some(if fullscreen { WindowBounds::Fullscreen(bounds) } else { WindowBounds::Windowed(bounds) }),
+        window_bounds: Some(match (last.maximized, fullscreen) {
+            (true, _) => WindowBounds::Maximized(bounds),
+            (false, true) => WindowBounds::Fullscreen(bounds),
+            (false, false) => WindowBounds::Windowed(bounds),
+        }),
+        display_id: place.map(|(_, display)| display),
+        restore_position: place.is_some(),
+        session: boot.primary.then(|| last.session.unwrap_or_default()),
         titlebar: Some(TitlebarOptions {
             title: Some("MavPlayer".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
         app_id: Some(crate::integration::APP_ID.to_string()),
-        window_min_size: Some(size(px(min_w), px(280.))),
+        window_min_size: Some(gpui::size(px(min_w), px(280.))),
         window_decorations: Some(WindowDecorations::Server),
         focus: true,
         show: true,
         ..Default::default()
     };
     log::debug!("startup: opening window at {:.0} ms", crate::ms_since_start());
-    match cx.open_window(options, move |window, cx| cx.new(|cx| PlayerView::new(window, cx, boot))) {
+    let open = move |window: &mut Window, cx: &mut App| {
+        // Leaving fullscreen goes back to maximized.
+        if last.maximized && fullscreen {
+            window.toggle_fullscreen();
+        }
+        cx.new(|cx| PlayerView::new(window, cx, boot))
+    };
+    match cx.open_window(options, open) {
         Ok(handle) => {
             cx.global_mut::<Shell>().window = Some(handle);
             crate::instance::set_background(false);
@@ -227,18 +255,21 @@ fn handle(msg: Incoming, cx: &mut App) {
             None => reopen(Opened { sources: req.sources, modes: req.modes }, req.fullscreen, cx),
         },
         Incoming::Urls(urls) => {
-            let mut media = Opened::default();
-            for url in &urls {
-                media.extend(crate::playlist::sources_for_arg(url));
-            }
+            let find = move || {
+                let mut media = Opened::default();
+                for url in &urls {
+                    media.extend(crate::playlist::sources_for_arg(url));
+                }
+                media
+            };
             match open {
                 Some(w) => {
                     let _ = w.update(cx, |v, window, cx| {
                         v.show_window(window, cx);
-                        v.open_sources(media, window, cx)
+                        v.open_media(find, Vec::new(), window, cx)
                     });
                 }
-                None => reopen(media, false, cx),
+                None => reopen(find(), false, cx),
             }
         }
         Incoming::Tray(TrayEvent::Quit) => {

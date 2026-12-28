@@ -49,9 +49,9 @@ impl Snapshot {
         self.sources == other.sources && self.modes == other.modes
     }
 
-    fn needs_autosave(&self, saved: &Self) -> bool {
-        !self.same_items(saved)
-            || self.current != saved.current
+    /// Whether it was left somewhere else, by more than a few seconds.
+    fn moved_on(&self, saved: &Self) -> bool {
+        self.current != saved.current
             || match (self.position, saved.position) {
                 (Some(a), Some(b)) => (a - b).abs() >= 5.0,
                 (a, b) => a != b,
@@ -596,24 +596,39 @@ impl Library {
         slot.set_modes(slot.snapshot().modes.or(modes));
     }
 
+    /// Takes in what the window shows of the active playlist. Its items and
+    /// play modes are saved if the user asked (`manual`) or autosave is on.
+    /// Where it was left isn't an edit: that is always kept.
     pub fn capture(&mut self, mut snapshot: Snapshot, exact: bool, manual: bool) {
         snapshot.normalize();
         let slot = &mut self.slots[self.active];
         if manual {
             slot.write_failed = None; // asked for: try now
         }
-        if (manual || (slot.autosave && (exact || snapshot.needs_autosave(&slot.saved)))) && slot.saved != snapshot {
-            if !slot.saved.same_items(&snapshot) {
-                if slot.read_only {
-                    slot.unwritten = true;
-                } else {
-                    slot.items_dirty = true;
-                }
+        let mut keep = snapshot.clone();
+        if !(manual || slot.autosave) {
+            // Unsaved edits may have moved the current item, or added it.
+            keep.sources = slot.saved.sources.clone();
+            keep.modes = slot.saved.modes;
+            let item = snapshot.current.map(|i| &snapshot.sources[i]);
+            if item != snapshot.current.and_then(|i| keep.sources.get(i)) {
+                keep.current = keep.sources.iter().position(|source| Some(source) == item);
             }
-            if (slot.saved.current, slot.saved.position) != (snapshot.current, snapshot.position) {
+            if keep.current.is_none() {
+                (keep.current, keep.position) = (slot.saved.current, slot.saved.position);
+            }
+        }
+        let edited = !slot.saved.same_items(&keep);
+        if manual || exact || edited || keep.moved_on(&slot.saved) {
+            if edited && slot.read_only {
+                slot.unwritten = true;
+            } else if edited {
+                slot.items_dirty = true;
+            }
+            if (slot.saved.current, slot.saved.position) != (keep.current, keep.position) {
                 slot.meta_dirty = true;
             }
-            slot.saved = snapshot.clone();
+            slot.saved = keep;
         }
         slot.draft = Some(snapshot);
     }
@@ -1356,6 +1371,35 @@ mod tests {
         assert!(!lib.slots.iter().any(|s| s.items_dirty || s.meta_dirty));
         assert!(lib.switch(0));
         assert_eq!(lib.snapshot(), &snapshot("saved.mp4", 10.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_a_playlist_was_left_is_kept_without_autosave() {
+        let dir = scratch("place");
+        let mut lib = Library::load_in(dir.clone(), true);
+        lib.create("Mix".into());
+        lib.capture(files(&["/m/a", "/m/b", "/m/c"]), true, true);
+        lib.set_autosave(false);
+        lib.flush().unwrap();
+        let left_at = |sources: &[&str], current, position| Snapshot {
+            current: Some(current),
+            position: Some(position),
+            ..files(sources)
+        };
+        let saved = || Library::load_in(dir.clone(), true).snapshot().clone();
+        lib.capture(left_at(&["/m/a", "/m/b", "/m/c"], 1, 40.0), true, false);
+        lib.flush().unwrap();
+        assert_eq!(saved(), left_at(&["/m/a", "/m/b", "/m/c"], 1, 40.0));
+        // An unsaved edit isn't saved along, and the item is found where it
+        // is in the saved playlist.
+        lib.capture(left_at(&["/m/c", "/m/a"], 0, 50.0), true, false);
+        lib.flush().unwrap();
+        assert_eq!(saved(), left_at(&["/m/a", "/m/b", "/m/c"], 2, 50.0));
+        // An item that was never saved leaves the place as it was.
+        lib.capture(left_at(&["/m/new"], 0, 60.0), true, false);
+        lib.flush().unwrap();
+        assert_eq!(saved(), left_at(&["/m/a", "/m/b", "/m/c"], 2, 50.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

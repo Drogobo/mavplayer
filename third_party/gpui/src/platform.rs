@@ -493,6 +493,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn activate_with_token(&self, _token: &str) {
         self.activate()
     }
+    /// MavPlayer patch: see `WindowOptions::session`.
+    fn session_id(&self) -> Option<String> {
+        None
+    }
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
@@ -1148,6 +1152,16 @@ pub struct WindowOptions {
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
+
+    /// MavPlayer patch: the origin of `window_bounds` is where the window was
+    /// left, so it goes there and not where the window manager would put a new
+    /// one. X11 only: elsewhere the origin always counts, or (Wayland) never.
+    pub restore_position: bool,
+
+    /// MavPlayer patch: has the Wayland compositor put the window back where
+    /// it was, if it can. The ID comes from `Window::session_id`; an empty one
+    /// starts a new session. Only one window at a time can have a session.
+    pub session: Option<String>,
 }
 
 /// The variables that can be configured when creating a new window
@@ -1197,6 +1211,11 @@ pub(crate) struct WindowParams {
     pub window_min_size: Option<Size<Pixels>>,
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
+
+    #[cfg_attr(not(feature = "x11"), allow(dead_code))]
+    pub restore_position: bool,
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    pub session: Option<String>,
 }
 
 /// Represents the status of how a window should be opened.
@@ -1255,6 +1274,8 @@ impl Default for WindowOptions {
             window_min_size: None,
             window_decorations: None,
             tabbing_identifier: None,
+            restore_position: false,
+            session: None,
         }
     }
 }

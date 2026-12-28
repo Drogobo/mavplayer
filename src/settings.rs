@@ -255,6 +255,20 @@ fn de_bar_controls<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BarCont
     Ok(out)
 }
 
+/// How the first window was left, for the next one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowState {
+    /// When neither maximized nor fullscreen, like `position`.
+    pub size: Option<(f32, f32)>,
+    /// Unknown on Wayland, where only the compositor knows it (`session`).
+    pub position: Option<(f32, f32)>,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    /// What the Wayland compositor remembers the window's place under.
+    pub session: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -301,7 +315,9 @@ pub struct Settings {
     pub seek_step_large: f64,
     pub volume_step: f64,
     pub max_volume: u32,
-    pub exact_seeks: bool,
+    /// Jumps with the keys and the wheel may go up to half as far again, or
+    /// only half as far, to a keyframe: that takes less decoding.
+    pub rough_seeks: bool,
     pub seek_drag: SeekDragMode,
     pub screenshot_dir: Option<PathBuf>,
     pub timeline_thumbnails: bool,
@@ -381,7 +397,7 @@ pub struct Settings {
     // Repeat and shuffle for playlists without their own (`PlayModes`).
     pub repeat: RepeatMode,
     pub shuffle: bool,
-    pub window_size: Option<(f32, f32)>,
+    pub window: WindowState,
     pub recent: Vec<MediaSource>,
     pub last_dir: Option<PathBuf>,
     /// Which defaults this file was written with (see `Settings::from_value`).
@@ -424,7 +440,7 @@ impl Default for Settings {
             seek_step_large: 60.0,
             volume_step: 5.0,
             max_volume: 130,
-            exact_seeks: true,
+            rough_seeks: false,
             seek_drag: SeekDragMode::KeepPlaying,
             screenshot_dir: None,
             timeline_thumbnails: true,
@@ -484,7 +500,7 @@ impl Default for Settings {
             muted: false,
             repeat: RepeatMode::Off,
             shuffle: false,
-            window_size: None,
+            window: WindowState::default(),
             recent: Vec::new(),
             last_dir: None,
             config_version: CONFIG_VERSION,
@@ -626,11 +642,7 @@ impl Settings {
         self.timeline_fullscreen_height = own.then(|| self.visualization_height(false));
     }
 
-    /// The folder of the thumbnail, waveform and album art cache.
-    pub fn cache_dir(&self) -> PathBuf {
-        dirs::cache_dir().map(|p| p.join("mavplayer")).unwrap_or_else(config_dir).join("thumbnails")
-    }
-
+    /// The folder screenshots go to.
     pub fn screenshot_dir(&self) -> PathBuf {
         self.screenshot_dir
             .clone()
@@ -645,6 +657,14 @@ pub fn config_dir() -> PathBuf {
         return PathBuf::from(d);
     }
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("mavplayer")
+}
+
+/// Where thumbnails, waveforms and album art are cached.
+pub fn cache_dir() -> &'static Path {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        dirs::cache_dir().map(|p| p.join("mavplayer")).unwrap_or_else(config_dir).join("thumbnails")
+    });
+    &DIR
 }
 
 pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(p: &Path) -> Option<T> {
@@ -760,6 +780,9 @@ impl Settings {
 
     fn save_to(&self, path: &Path, saved: &mut Option<serde_json::Value>) -> std::io::Result<()> {
         let mine = serde_json::to_value(self)?;
+        if saved.as_ref() == Some(&mine) {
+            return Ok(());
+        }
         let _lock = lock_beside(path);
         let on_disk = std::fs::read(path).ok().and_then(|d| serde_json::from_slice(&d).ok());
         let merged = match (on_disk, saved.as_ref()) {

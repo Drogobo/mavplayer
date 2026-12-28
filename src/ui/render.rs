@@ -1,154 +1,37 @@
 //! Rendering of the main window.
 
-#[path = "subtitle_bitmap.rs"]
-mod subtitle_bitmap;
-#[path = "subtitle_fonts.rs"]
-mod subtitle_fonts;
-#[path = "subtitle_style.rs"]
-mod subtitle_style;
-
 use super::actions::*;
 use super::dialogs::Dialog;
+use super::fields::Field;
 use super::keymap;
 use super::menu::MenuItem as M;
 use super::menus::MENUBAR;
 use super::picture::{Chrome, picture_rect};
 use super::player::{Aspect, Drag, PlayerView, SliderFn};
 use super::preferences::Page;
+use super::subtitles::SubtitleArea;
 use super::theme::{Theme, overlay_theme};
 use super::widgets::{format_speed, format_time, frac_to_speed, icon, speed_to_frac, tooltip};
-use crate::engine::{MediaSource, Status, SubContent, TrackKind};
+use crate::engine::{MediaSource, Status, TrackKind};
 use crate::icons::Icon;
-use crate::settings::{BarControl, PlaylistThumbnails, RepeatMode, ScrollAction, SubStyle, TimelineVisualization};
+use crate::settings::{BarControl, RepeatMode, ScrollAction, TimelineVisualization};
 use gpui::{
-    AnyElement, AnyView, Bounds, ClickEvent, Context, Corners, CursorStyle, Decorations, Div, DragMoveEvent, ElementId,
-    ExternalPaths, Focusable, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    RenderImage, ResizeEdge, Resource, ScrollWheelEvent, SharedString, Stateful, StyleRefinement, Window,
-    WindowControlArea, canvas, deferred, div, img, point, prelude::*, px, relative, rgba, size,
+    AnyElement, AnyView, Bounds, ClickEvent, Context, CursorStyle, Decorations, Div, ElementId, ExternalPaths, Hsla,
+    ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ResizeEdge, Resource, ScrollWheelEvent,
+    SharedString, Stateful, StyleRefinement, Window, WindowControlArea, canvas, div, img, point, prelude::*, px,
+    relative, rgba, size,
 };
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-fn waveform_badge(color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            for (i, h) in [3.0, 7.0, 11.0, 5.0, 8.0].into_iter().enumerate() {
-                let origin = point(bounds.origin.x + px(i as f32 * 2.4), bounds.origin.y + px((12.0 - h) * 0.5));
-                window.paint_quad(gpui::fill(Bounds::new(origin, size(px(1.5), px(h))), color));
-            }
-        },
-    )
-    .size(px(12.))
-    .into_any_element()
-}
-
-/// A cached audio-only waveform occupies the same preview slot as a video thumbnail.
-/// The icon a playlist row shows in place of a picture or waveform it doesn't
-/// have: what the file holds once probed, otherwise a guess from the source.
-fn default_media_icon(it: &crate::playlist::PlaylistItem) -> Icon {
-    if it.video_stream.is_some() {
-        return Icon::Video;
-    }
-    if it.audio_stream.is_some() {
-        return Icon::Audio;
-    }
-    let audio = match &it.source {
-        MediaSource::Cd { .. } => true,
-        MediaSource::File(path) => path
-            .extension()
-            .is_some_and(|e| crate::playlist::AUDIO_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())),
-        _ => false,
-    };
-    if audio { Icon::Audio } else { Icon::Video }
-}
-
-fn waveform_thumbnail(peaks: Arc<crate::engine::waveform::Peaks>, color: Hsla) -> AnyElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            if peaks.is_empty() {
-                return;
-            }
-            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            if w <= 0.0 || h <= 0.0 {
-                return;
-            }
-            let columns = (w.ceil() as usize).clamp(1, 256);
-            for x in 0..columns {
-                let from = x * peaks.len() / columns;
-                let to = ((x + 1) * peaks.len() / columns).max(from + 1).min(peaks.len());
-                let slice = &peaks[from..to];
-                let lo = slice.iter().map(|p| p[0]).min().unwrap_or(0) as f32 / 32768.0;
-                let hi = slice.iter().map(|p| p[1]).max().unwrap_or(0) as f32 / 32768.0;
-                let top = (h * (1.0 - hi) * 0.5).clamp(0.0, h);
-                let bottom = (h * (1.0 - lo) * 0.5).clamp(top, h);
-                window.paint_quad(gpui::fill(
-                    Bounds::new(
-                        point(bounds.origin.x + px(x as f32 * w / columns as f32), bounds.origin.y + px(top)),
-                        size(px((w / columns as f32).max(1.0)), px((bottom - top).max(1.0))),
-                    ),
-                    color,
-                ));
-            }
-        },
-    )
-    .w(px(72.))
-    .h(px(44.))
-    .flex_none()
-    .into_any_element()
-}
 
 const TITLEBAR_H: f32 = 34.0;
 /// Fullscreen control bar height: seek row (18) + gap (4) + buttons row (38)
 /// + vertical padding (6 + 8). The extra 40 px above it is only a gradient.
 const FULLSCREEN_CONTROL_BAR_H: f32 = 74.0;
 const RESIZE_EDGE: f32 = 6.0;
-/// Playlist row height and the list's vertical padding (`py_1`).
-const ROW_H: f32 = 34.0;
 /// How far the fullscreen controls' background fades out above them.
 const OVERLAY_FADE: Pixels = px(40.);
-const LIST_PAD: f32 = 4.0;
-
-/// A playlist row or selected group being dragged to a new position.
-pub struct PlaylistDrag {
-    pub ids: Vec<u64>,
-    pub anchor: u64,
-    pub title: SharedString,
-}
-
-/// What follows the pointer while a playlist row is dragged.
-struct PlaylistDragPreview {
-    title: SharedString,
-    theme: Theme,
-    /// Where the row was grabbed, relative to its top-left corner. GPUI draws
-    /// the preview at `pointer - grab`, so the tag is pushed out by this much
-    /// to sit just below and to the right of the pointer.
-    grab: Point<Pixels>,
-}
-
-impl Render for PlaylistDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        div().pl(self.grab.x + px(14.)).pt(self.grab.y + px(12.)).child(
-            div()
-                .max_w(px(280.))
-                .px_3()
-                .py_1()
-                .rounded(px(6.))
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.accent)
-                .shadow_md()
-                .text_size(px(13.))
-                .text_color(t.text)
-                .truncate()
-                .child(self.title.clone()),
-        )
-    }
-}
 
 /// Where the picture goes inside `area`.
 pub fn video_rect(area: Bounds<Pixels>, img: (u32, u32), aspect: Aspect, zoom: f32) -> Bounds<Pixels> {
@@ -175,7 +58,8 @@ pub fn video_rect(area: Bounds<Pixels>, img: (u32, u32), aspect: Aspect, zoom: f
     Bounds::new(point(px(x.round()), px(y.round())), size(px(w.round()), px(h.round())))
 }
 
-fn frac_in(bounds: Bounds<Pixels>, p: Point<Pixels>, vertical: bool) -> f32 {
+/// How far along `bounds` `p` is (0..1; from the bottom if `vertical`).
+pub(super) fn frac_in(bounds: Bounds<Pixels>, p: Point<Pixels>, vertical: bool) -> f32 {
     if vertical {
         let h = f32::from(bounds.size.height).max(1.0);
         (1.0 - (f32::from(p.y) - f32::from(bounds.origin.y)) / h).clamp(0.0, 1.0)
@@ -183,33 +67,6 @@ fn frac_in(bounds: Bounds<Pixels>, p: Point<Pixels>, vertical: bool) -> f32 {
         let w = f32::from(bounds.size.width).max(1.0);
         ((f32::from(p.x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0)
     }
-}
-
-/// Check GPUI's actual font selection, not its implicit fallback.
-/// This does not register fonts or write configuration.
-pub(super) fn installed_subtitle_font(family: &str, cx: &mut Context<PlayerView>) -> bool {
-    subtitle_fonts::has_family(family, cx)
-}
-
-/// Reports the source selected for the default subtitle font.
-pub(super) use subtitle_fonts::DefaultFontSource;
-
-pub(super) fn default_subtitle_font_source(cx: &mut Context<PlayerView>) -> DefaultFontSource {
-    subtitle_fonts::default_font_source(cx)
-}
-
-/// Font metadata for Preferences, independent of subtitle rendering.
-pub(super) fn subtitle_available_weights(family: &str) -> Vec<u16> {
-    subtitle_fonts::available_weights(family)
-}
-
-pub(super) fn subtitle_weight_supported(family: &str, weight: u16) -> u16 {
-    subtitle_fonts::supported_weight(family, weight)
-}
-
-/// Available installed font families for the Preferences picker.
-pub(super) fn subtitle_font_families() -> &'static [String] {
-    subtitle_fonts::installed_families()
 }
 
 impl PlayerView {
@@ -556,7 +413,7 @@ impl PlayerView {
         let show_controls = self.controls_visible();
         let has_video = st.media.as_ref().map(|m| m.has_video()).unwrap_or(false);
 
-        let frame = self.frame.clone();
+        let has_frame = self.frame.is_some();
         let fsize = self.frame_size;
         let aspect = self.aspect;
         let zoom = self.zoom;
@@ -570,49 +427,7 @@ impl PlayerView {
             self.player.set_display_size((f32::from(s.width) * scale) as u32, (f32::from(s.height) * scale) as u32);
         }
 
-        // Subtitles at the current position.
-        let pos = self.player.position() - self.sub_delay;
-        let mut subs = std::mem::take(&mut self.subs);
-        // A DVD with menus draws its subpictures itself (buttons and forced
-        // subtitles show even with subtitles off).
-        let dvd_nav = self.player.with_state(|s| s.dvd.is_some());
-        if (self.subs_visible() || dvd_nav) && active {
-            self.player.subtitles_at(pos, &mut subs);
-        } else {
-            subs.clear();
-        }
-        // (image, x, y, w, h, canvas w, canvas h)
-        #[allow(clippy::type_complexity)]
-        let mut bitmaps: Vec<(Arc<RenderImage>, f32, f32, f32, f32, u32, u32)> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
-        for ev in &subs {
-            match &ev.content {
-                SubContent::Text(s) => texts.push(s.clone()),
-                SubContent::Bitmap(bms) => {
-                    for b in bms.iter() {
-                        let entry = self.sub_images.entry(b.id).or_insert_with(|| {
-                            let img = image::RgbaImage::from_raw(b.w, b.h, b.bgra.clone()).unwrap_or_default();
-                            (Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)])), 0)
-                        });
-                        entry.1 = 0;
-                        bitmaps.push((
-                            entry.0.clone(),
-                            b.x as f32,
-                            b.y as f32,
-                            b.w as f32,
-                            b.h as f32,
-                            b.canvas_w,
-                            b.canvas_h,
-                        ));
-                    }
-                }
-            }
-        }
-        self.subs = subs;
-        let (vw, vh) =
-            self.player.with_state(|s| s.video.as_ref().map(|v| (v.width as u32, v.height as u32))).unwrap_or(fsize);
-        let canvas_size = self.player.subtitle_canvas();
-
+        let (pictures, lines) = self.current_subtitles();
         let picture = canvas(
             move |b, window, _| {
                 bcell.set(b);
@@ -627,25 +442,9 @@ impl PlayerView {
             },
             move |b, _, window, _| {
                 // The picture itself is drawn beneath, by `picture::Picture`.
-                if frame.is_some() {
-                    let r = picture_rect(b, fsize, aspect, zoom, window.scale_factor());
-                    // Bitmap subtitles (PGS/DVD/DVB) are positioned on the video frame.
-                    for (img, x, y, w, h, cw, ch) in bitmaps {
-                        let (cw, ch) = if cw > 0 {
-                            (cw, ch)
-                        } else if canvas_size.0 > 0 {
-                            canvas_size
-                        } else {
-                            (vw.max(1), vh.max(1))
-                        };
-                        let sx = f32::from(r.size.width) / cw as f32;
-                        let sy = f32::from(r.size.height) / ch as f32;
-                        let rb = Bounds::new(
-                            point(r.origin.x + px(x * sx), r.origin.y + px(y * sy)),
-                            size(px(w * sx), px(h * sy)),
-                        );
-                        let _ = window.paint_image(rb, Corners::default(), img, 0, false);
-                    }
+                if has_frame {
+                    let video = picture_rect(b, fsize, aspect, zoom, window.scale_factor());
+                    pictures.into_iter().for_each(|picture| picture.paint(video, window));
                 }
             },
         )
@@ -773,22 +572,18 @@ impl PlayerView {
             }));
 
         // Text subtitles need the current layout, not the previous video_bounds.
-        if !texts.is_empty() {
+        if !lines.is_empty() {
             let player = cx.entity().downgrade();
-            let has_frame = self.frame.is_some();
             root = root.child(
                 canvas(
                     move |area, window, cx| {
                         if area.size.width <= px(0.) || area.size.height <= px(0.) {
                             return None;
                         }
-                        let dpi = window.scale_factor();
-                        let rect = if has_frame { picture_rect(area, fsize, aspect, zoom, dpi) } else { area };
-                        let subtitles = player
-                            .update(cx, |this, cx| {
-                                this.text_subtitles(&texts, rect, area, fullscreen && show_controls, dpi, cx)
-                            })
-                            .ok()?;
+                        let scale = window.scale_factor();
+                        let video = if has_frame { picture_rect(area, fsize, aspect, zoom, scale) } else { area };
+                        let place = SubtitleArea { video, area, controls: fullscreen && show_controls, scale };
+                        let subtitles = player.update(cx, |this, cx| this.text_subtitles(&lines, place, cx)).ok()?;
                         let mut overlay = div().relative().size_full().child(subtitles).into_any_element();
                         overlay.prepaint_as_root(
                             area.origin,
@@ -814,7 +609,7 @@ impl PlayerView {
 
         // Idle / audio-only / loading screens.
         if self.frame.is_none() {
-            let placeholder: AnyElement = if self.reading_disc {
+            let placeholder: AnyElement = if self.reading_disc.is_some() {
                 self.status_screen(Icon::Disc, "Reading disc…", None)
             } else if !active {
                 self.idle_screen(cx)
@@ -902,192 +697,6 @@ impl PlayerView {
         root.into_any_element()
     }
 
-    fn text_subtitles(
-        &mut self,
-        texts: &[String],
-        rect: Bounds<Pixels>,
-        area: Bounds<Pixels>,
-        fullscreen_controls_visible: bool,
-        dpi: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let h = f32::from(rect.size.height).max(100.0);
-        let font = subtitle_style::font_size(h, self.settings.sub_scale);
-        let picture_bottom = f32::from(rect.origin.y - area.origin.y) + f32::from(rect.size.height);
-        let area_height = f32::from(area.size.height);
-        let distance = h * self.settings.sub_margin;
-        let left = f32::from(rect.origin.x - area.origin.x);
-        let width = f32::from(rect.size.width);
-        let lines: Vec<String> = texts
-            .iter()
-            .flat_map(|t| t.lines().map(|l| l.to_string()).collect::<Vec<_>>())
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let style = self.settings.sub_style;
-        let font_weight = self.settings.sub_font_weight.clamp(100, 900);
-        let gpui_weight = gpui::FontWeight(f32::from(font_weight));
-        // Lazy embedded fallback registration, only when a text subtitle needs it.
-        let font_family = subtitle_fonts::resolve_family(&self.settings.sub_font_family, cx);
-        let line_height = subtitle_style::line_height(font);
-        let row_pad = font * subtitle_style::BOX_VERTICAL_PADDING_FACTOR;
-        let line_gap = font
-            * if style == SubStyle::Outline {
-                subtitle_style::OUTLINE_LINE_GAP_FACTOR
-            } else {
-                subtitle_style::LINE_GAP_FACTOR
-            };
-        // Render Outline rows before positioning: soft wrapping inside Cosmic Text
-        // can turn one source line into multiple visual lines.
-        let outline_scale = (dpi * subtitle_bitmap::supersampling()).clamp(0.5, 8.0);
-        let outline_pad = subtitle_bitmap::padding(font, outline_scale) as f32 / outline_scale;
-        let mut outline_bitmaps = Vec::new();
-        let mut block_height = 0.0;
-        for line in &lines {
-            if style == SubStyle::Outline {
-                let key = subtitle_bitmap::cache_key(line, &font_family, font_weight, font, width * 0.9, outline_scale);
-                let bitmap = if let Some((image, image_w, image_h, age)) = self.outlined_sub_images.get_mut(&key) {
-                    *age = 0;
-                    Some((image.clone(), *image_w, *image_h))
-                } else {
-                    subtitle_bitmap::render_line(line, &font_family, font_weight, font, width * 0.9, outline_scale).map(
-                        |(image, image_w, image_h)| {
-                            self.outlined_sub_images.insert(key, (image.clone(), image_w, image_h, 0));
-                            (image, image_w, image_h)
-                        },
-                    )
-                };
-                // Bitmap includes top/bottom stroke padding. The layout row does not:
-                // the painted image starts one padding amount above its row.
-                let row_height = bitmap.as_ref().map_or(line_height, |(_, _, image_h)| {
-                    (*image_h as f32 / outline_scale - 2.0 * outline_pad).max(line_height)
-                });
-                block_height += row_height;
-                outline_bitmaps.push((bitmap, row_height));
-            } else {
-                block_height += line_height + 2.0 * row_pad;
-            }
-        }
-        block_height += line_gap * lines.len().saturating_sub(1) as f32;
-        let margin = subtitle_style::bottom_margin(
-            self.settings.sub_position,
-            picture_bottom,
-            area_height,
-            distance,
-            block_height,
-        );
-        // Fullscreen controls overlay the video. Keep the entire subtitle block
-        // at least `distance` above the control bar, regardless of position mode.
-        // Windowed controls are outside the video area and need no adjustment.
-        let margin = subtitle_style::margin_above_controls(
-            margin,
-            distance,
-            if fullscreen_controls_visible {
-                FULLSCREEN_CONTROL_BAR_H
-                    + if self.player.with_state(|st| self.thumbnails.has_previews(st, &self.settings, true)) {
-                        self.settings.visualization_height(true) as f32 + 2.0
-                    } else {
-                        0.0
-                    }
-            } else {
-                0.0
-            },
-        );
-        // The outline texture extends below the layout row by its stroke padding.
-        // Reserve that space too, especially above fullscreen controls.
-        let margin = margin + if style == SubStyle::Outline { outline_pad } else { 0.0 };
-        let mut col = div()
-            .absolute()
-            .left(px(left + width * 0.05))
-            .w(px(width * 0.9))
-            .bottom(px(margin))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(line_gap))
-            .text_size(px(font))
-            .line_height(px(subtitle_style::line_height(font)))
-            .font_family(font_family.to_owned())
-            .font_weight(gpui_weight);
-        for (index, line) in lines.into_iter().enumerate() {
-            let line: SharedString = line.into();
-            let el: AnyElement = match style {
-                SubStyle::Box => div()
-                    .px(px(font * subtitle_style::BOX_HORIZONTAL_PADDING_FACTOR))
-                    .py(px(font * subtitle_style::BOX_VERTICAL_PADDING_FACTOR))
-                    .bg(rgba(0x000000b0))
-                    .rounded(px(4.))
-                    .font_family(font_family.to_owned())
-                    .font_weight(gpui_weight)
-                    .text_color(gpui::white())
-                    .text_center()
-                    .child(line)
-                    .into_any_element(),
-                SubStyle::Outline => {
-                    // EXPERIMENT: both white fill and black stroke come from one
-                    // Cosmic Text alpha mask, avoiding GPUI/Cosmic glyph mismatch.
-                    let scale = outline_scale;
-                    let (bitmap, row_height) = &outline_bitmaps[index];
-                    if let Some((image, image_w, image_h)) = bitmap {
-                        let logical_w = *image_w as f32 / scale;
-                        let logical_h = *image_h as f32 / scale;
-                        let pad = outline_pad;
-                        let image = image.clone();
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(*row_height))
-                            .child(
-                                canvas(
-                                    |bounds, _, _| bounds,
-                                    move |bounds, _, window, _| {
-                                        let x = bounds.origin.x + px((f32::from(bounds.size.width) - logical_w) * 0.5);
-                                        let y = bounds.origin.y - px(pad);
-                                        let target = Bounds::new(point(x, y), size(px(logical_w), px(logical_h)));
-                                        let _ = window.paint_image(target, Corners::default(), image.clone(), 0, false);
-                                    },
-                                )
-                                .absolute()
-                                .size_full(),
-                            )
-                            .into_any_element()
-                    } else {
-                        // Retain native rendering as a fallback if bitmap creation fails.
-                        // Keep stroke and fill in GPUI, so both use the exact same
-                        // resolved font face and weight (including fallback rules).
-                        let offset = (font / 16.0).max(1.2);
-                        // Unlike Box, Outline has no extra per-row vertical
-                        // padding. Natural line height keeps consecutive lines compact.
-                        let mut d = div().relative().w_full().h(px(line_height)).text_center();
-                        for (dx, dy) in [
-                            (-offset, 0.0),
-                            (offset, 0.0),
-                            (0.0, -offset),
-                            (0.0, offset),
-                            (-offset, -offset),
-                            (offset, offset),
-                            (-offset, offset),
-                            (offset, -offset),
-                        ] {
-                            d = d.child(
-                                div()
-                                    .absolute()
-                                    .left(px(dx))
-                                    .top(px(dy))
-                                    .w_full()
-                                    .text_color(rgba(0x000000e6))
-                                    .child(line.clone()),
-                            );
-                        }
-                        d.child(div().absolute().top_0().w_full().text_color(gpui::white()).child(line))
-                            .into_any_element()
-                    }
-                }
-            };
-            col = col.child(el);
-        }
-        col.into_any_element()
-    }
-
     fn status_screen(&self, i: Icon, title: &str, sub: Option<String>) -> AnyElement {
         div()
             .absolute()
@@ -1110,13 +719,14 @@ impl PlayerView {
 
     fn idle_screen(&self, cx: &mut Context<Self>) -> AnyElement {
         let ot = overlay_theme(&self.theme);
-        let tile = |this: &Self,
-                    id: &'static str,
-                    i: Icon,
-                    label: &'static str,
-                    f: fn(&mut Self, &mut Window, &mut Context<Self>),
-                    cx: &mut Context<Self>| {
-            let _ = this;
+        type Click = fn(&mut PlayerView, &mut Window, &mut Context<PlayerView>);
+        let tiles: [(&'static str, Icon, &str, Click); 4] = [
+            ("idle-file", Icon::OpenFile, "Open File", |t, w, cx| t.prompt_open(false, false, w, cx)),
+            ("idle-folder", Icon::OpenFolder, "Open Folder", |t, w, cx| t.prompt_open(true, false, w, cx)),
+            ("idle-url", Icon::Url, "Open URL", |t, w, cx| t.show_dialog(Dialog::OpenUrl, w, cx)),
+            ("idle-disc", Icon::Disc, "Play Disc", |t, w, cx| t.show_dialog(Dialog::OpenDisc, w, cx)),
+        ];
+        let tiles = tiles.map(|(id, i, label, open)| {
             div()
                 .id(id)
                 .w(px(116.))
@@ -1135,8 +745,8 @@ impl PlayerView {
                 .occlude()
                 .child(icon(i, px(26.), ot.text))
                 .child(div().text_size(px(13.)).text_color(ot.text).child(label))
-                .on_click(cx.listener(move |this, _, w, cx| f(this, w, cx)))
-        };
+                .on_click(cx.listener(move |this, _, w, cx| open(this, w, cx)))
+        });
         let mut recent = div().flex().flex_col().gap(px(2.)).w(px(480.)).max_w(relative(0.9));
         if !self.settings.recent.is_empty() {
             recent = recent.child(div().text_size(px(12.)).text_color(ot.text_dim).mb_1().child("Recent"));
@@ -1146,13 +756,7 @@ impl PlayerView {
             let ic = match r {
                 MediaSource::Dvd { .. } | MediaSource::Cd { .. } => Icon::Disc,
                 MediaSource::Url(_) => Icon::Url,
-                MediaSource::File(p)
-                    if crate::playlist::AUDIO_EXTS.contains(
-                        &p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default().as_str(),
-                    ) =>
-                {
-                    Icon::Audio
-                }
+                MediaSource::File(p) if crate::playlist::is_audio_path(p) => Icon::Audio,
                 _ => Icon::Video,
             };
             recent = recent.child(
@@ -1187,46 +791,7 @@ impl PlayerView {
             .child(
                 div().text_size(px(14.)).text_color(ot.text_dim).child("Drop files here, or choose something to play"),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_3()
-                    .mt_2()
-                    .child(tile(
-                        self,
-                        "idle-file",
-                        Icon::OpenFile,
-                        "Open File",
-                        |t, w, cx| t.prompt_open(false, false, w, cx),
-                        cx,
-                    ))
-                    .child(tile(
-                        self,
-                        "idle-folder",
-                        Icon::OpenFolder,
-                        "Open Folder",
-                        |t, w, cx| t.prompt_open(true, false, w, cx),
-                        cx,
-                    ))
-                    .child(tile(
-                        self,
-                        "idle-url",
-                        Icon::Url,
-                        "Open URL",
-                        |t, w, cx| t.show_dialog(super::dialogs::Dialog::OpenUrl, w, cx),
-                        cx,
-                    ))
-                    .child(tile(
-                        self,
-                        "idle-disc",
-                        Icon::Disc,
-                        "Play Disc",
-                        |t, w, cx| t.show_dialog(super::dialogs::Dialog::OpenDisc, w, cx),
-                        cx,
-                    )),
-            )
+            .child(div().flex().flex_wrap().justify_center().gap_3().mt_2().children(tiles))
             .child(recent)
             .into_any_element()
     }
@@ -1324,7 +889,6 @@ impl PlayerView {
             .relative()
             .flex()
             .items_center()
-            .when(seekable, |d| d.cursor_pointer())
             .child(canvas(move |b, _, _| b1.set(b), |_, _, _, _| {}).absolute().size_full())
             .when(filmstrip, |d| {
                 d.child(self.thumbnails.visualization(
@@ -1457,6 +1021,12 @@ impl PlayerView {
                 )
             })
             .into_any_element()
+    }
+
+    /// Height of the fullscreen controls, which float over the video.
+    pub(super) fn overlay_controls_height(&self) -> f32 {
+        let previews = self.player.with_state(|st| self.thumbnails.has_previews(st, &self.settings, true));
+        FULLSCREEN_CONTROL_BAR_H + if previews { self.settings.visualization_height(true) as f32 + 2.0 } else { 0.0 }
     }
 
     fn background_activity(&self, t: Theme) -> AnyElement {
@@ -1604,7 +1174,7 @@ impl PlayerView {
         for c in shown {
             let el: AnyElement = match c {
                 BarControl::Stop => self
-                    .icon_button("btn-stop", Icon::Stop, "Stop", t, |this, _, w, cx| this.stop(w, cx), cx)
+                    .icon_button("btn-stop", Icon::Stop, "Stop", t, |this, _, w, cx| this.stop_by_user(w, cx), cx)
                     .into_any_element(),
                 BarControl::Previous => self
                     .icon_button(
@@ -1754,7 +1324,7 @@ impl PlayerView {
                     )))
                     .child(
                         div().flex_none().pl(px(super::bar::VOLUME_TEXT_LEAD)).child(
-                            match self.inputs.get("volume").filter(|_| self.editing_volume) {
+                            match self.inputs.get(&Field::Volume).filter(|_| self.editing_volume) {
                                 Some(input) => div()
                                     .w(px(44.))
                                     .h(px(22.))
@@ -1870,1137 +1440,6 @@ impl PlayerView {
             })
             .into_any_element()
     }
-
-    // ───────────────────────── playlist panel ─────────────────────────
-
-    pub(super) fn playlist_row_height(&self) -> f32 {
-        if super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).inline() { 52.0 } else { ROW_H }
-    }
-
-    fn playlist_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let viewport = window.viewport_size();
-        let max_width = (f32::from(viewport.width) - 120.).max(120.);
-        let width = self.settings.playlist_width.clamp(120., max_width);
-        let total_count = self.playlist.items.len();
-        let filter_input = if self.playlist_filter_open {
-            Some(self.input("playlist_filter", "Filter playlist…", window, cx))
-        } else {
-            None
-        };
-        let filtered = self.visible_playlist_indices(cx);
-        let count = filtered.len();
-        let total: f64 = self.playlist.items.iter().filter_map(|i| i.duration).sum();
-        let selected_count = self.playlist_selection.ids(&self.playlist.items).len();
-        let unsaved = self.playlist_unsaved(self.playlist_library.active);
-        let switch_bounds = Rc::new(Cell::new(Bounds::default()));
-        let measured_switch = switch_bounds.clone();
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .h(px(40.))
-            .border_b_1()
-            .border_color(t.chrome_border)
-            .child(
-                div()
-                    .id("playlist-switch")
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.hover))
-                    .child(canvas(move |b, _, _| measured_switch.set(b), |_, _, _, _| {}).absolute().size_full())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .text_size(px(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(div().min_w_0().truncate().child(self.playlist_library.name().to_owned()))
-                                    // Outside the name, so a long one doesn't cut it off.
-                                    .when(unsaved, |d| d.child(div().flex_none().child("*"))),
-                            )
-                            .child(div().text_size(px(11.)).text_color(t.text_dim).truncate().child(format!(
-                                "{total_count} item{}{}{}",
-                                if total_count == 1 { "" } else { "s" },
-                                if total > 0.0 { format!(" · {}", format_time(total)) } else { String::new() },
-                                if selected_count > 1 {
-                                    format!(" · {selected_count} selected")
-                                } else {
-                                    String::new()
-                                }
-                            ))),
-                    )
-                    .child(icon(Icon::DropDown, px(12.), t.text_dim))
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        if ev.is_right_click() {
-                            return;
-                        }
-                        let items = this.playlist_switch_menu();
-                        this.open_menu(items, super::menu::below(switch_bounds.get()), None, cx);
-                        cx.stop_propagation();
-                    })),
-            )
-            .child(self.icon_button(
-                "pl-open",
-                Icon::PlaylistFile,
-                "Open playlist file",
-                t,
-                |this, _, w, cx| this.prompt_open_playlist_file(w, cx),
-                cx,
-            ))
-            .child(self.icon_button(
-                "pl-search",
-                Icon::Search,
-                "Filter playlist",
-                t,
-                |this, _, window, cx| {
-                    this.playlist_filter_open = !this.playlist_filter_open;
-                    if this.playlist_filter_open {
-                        let input = this.input("playlist_filter", "Filter playlist…", window, cx);
-                        window.focus(&input.focus_handle(cx));
-                    } else {
-                        window.focus(&this.playlist_focus);
-                    }
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(self.icon_button(
-                "pl-add",
-                Icon::Add,
-                "Add files",
-                t,
-                |this, _, w, cx| {
-                    this.prompt_playlist_add(false, w, cx);
-                },
-                cx,
-            ))
-            .child(self.icon_button(
-                "pl-folder",
-                Icon::OpenFolder,
-                "Add folder",
-                t,
-                |this, _, w, cx| {
-                    this.prompt_playlist_add(true, w, cx);
-                },
-                cx,
-            ))
-            .child(self.icon_button(
-                "pl-save",
-                Icon::Save,
-                "Export playlist (M3U)",
-                t,
-                |this, _, w, cx| this.save_playlist(w, cx),
-                cx,
-            ))
-            .child(self.icon_button(
-                "pl-clear",
-                Icon::Clear,
-                "Clear playlist",
-                t,
-                |this, _, w, cx| {
-                    this.stop(w, cx);
-                    this.playlist.clear();
-                    this.playlist_selection.clear();
-                    this.playlist_hovered = None;
-                    cx.notify();
-                },
-                cx,
-            ));
-
-        let search_row = filter_input.map(|input| {
-            div().px_2().py_1().border_b_1().border_color(t.chrome_border).child(input).into_any_element()
-        });
-        let current = self.playlist.current;
-        let drop_at = self.pl_drop;
-        let filter_active = self.playlist_filter_open
-            && self.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty());
-        let list = gpui::uniform_list(
-            "playlist-items",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| {
-                let t = this.theme;
-                // The list also asks for row 0 alone, to measure it: that
-                // isn't what is on screen.
-                if range != (0..1) || count == 1 {
-                    let badge_entries = range
-                        .clone()
-                        .filter_map(|i| {
-                            filtered
-                                .get(i)
-                                .and_then(|&j| this.playlist.items.get(j))
-                                .and_then(|it| super::cache_badges::Entry::new(it, &this.settings))
-                        })
-                        .collect();
-                    this.cache_badges.retain_visible(badge_entries);
-                }
-                if super::playlist_thumbnails::PlaylistPreviews::mode(&this.settings).inline() {
-                    let visible: Vec<_> = range
-                        .clone()
-                        .filter_map(|i| {
-                            filtered
-                                .get(i)
-                                .and_then(|&j| this.playlist.items.get(j))
-                                .and_then(|it| super::playlist_thumbnails::Key::new(it, &this.settings))
-                        })
-                        .collect();
-                    this.playlist_previews.retain_visible(&visible);
-                    if this.settings.album_art {
-                        let music = range
-                            .clone()
-                            .filter_map(|i| {
-                                filtered
-                                    .get(i)
-                                    .and_then(|&j| this.playlist.items.get(j))
-                                    .and_then(super::album_art::AlbumArt::path)
-                                    .map(std::path::Path::to_path_buf)
-                            })
-                            .collect();
-                        let retired = this.album_art.note_visible(music);
-                        this.retire_images(retired);
-                    }
-                }
-                range
-                    .map(|display_index| {
-                        let i = filtered[display_index];
-                        let it = &this.playlist.items[i];
-                        let is_cur = current == Some(i);
-                        let title = it.display_title();
-                        let dur = if super::playlist_thumbnails::PlaylistPreviews::mode(&this.settings)
-                            == PlaylistThumbnails::Inline
-                        {
-                            this.playlist_previews
-                                .hover
-                                .as_ref()
-                                .filter(|h| h.id == it.id)
-                                .map(|h| format_time(h.duration * f64::from(h.fraction)))
-                                .or_else(|| it.duration.map(format_time))
-                                .unwrap_or_default()
-                        } else {
-                            it.duration.map(format_time).unwrap_or_default()
-                        };
-                        let dragging = cx.has_active_drag();
-                        let marker = |top: bool| {
-                            div()
-                                .absolute()
-                                .left_1()
-                                .right_1()
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(t.accent)
-                                .when(top, |d| d.top(px(-1.)))
-                                .when(!top, |d| d.bottom(px(-1.)))
-                        };
-                        let item_id = it.id;
-                        let selected = this.playlist_selection.contains(item_id);
-                        let drag_ids =
-                            if selected { this.playlist_selection.ids(&this.playlist.items) } else { vec![item_id] };
-                        let drag_title =
-                            if drag_ids.len() > 1 { format!("{} items", drag_ids.len()) } else { title.clone() };
-                        let drag_value = PlaylistDrag { ids: drag_ids, anchor: item_id, title: drag_title.into() };
-                        let failed = it.failed;
-                        let duration = it.duration.unwrap_or(0.0);
-                        let mode = super::playlist_thumbnails::PlaylistPreviews::mode(&this.settings);
-                        let key = super::playlist_thumbnails::Key::new(it, &this.settings);
-                        let entry = super::cache_badges::Entry::new(it, &this.settings);
-                        let cached = entry.as_ref().map(|entry| this.cache_badges.get(entry)).unwrap_or_default();
-                        let cover = super::album_art::AlbumArt::path(it)
-                            .filter(|_| mode.inline() && this.settings.album_art)
-                            .and_then(|path| this.album_art.get(path))
-                            .cloned();
-                        let audio_preview = if it.video_stream.is_none() && mode.inline() && cover.is_none() {
-                            entry.as_ref().and_then(|entry| this.cache_badges.waveform(entry))
-                        } else {
-                            None
-                        };
-                        // Scrubbing reads cached filmstrip samples. Without them a row has
-                        // nothing to scrub through, so it behaves like a static thumbnail.
-                        let can_scrub = mode.scrubbing()
-                            && key.as_ref().is_some_and(|key| {
-                                cached.video
-                                    || this.thumbnails.for_playlist(&key.path, key.stream, key.count, 0.0).is_some()
-                                    || this.playlist_previews.scrub(key, 0.0).is_some()
-                            });
-                        let bounds = Rc::new(Cell::new(Bounds::default()));
-                        let measured = bounds.clone();
-                        let image = if cover.is_some() {
-                            cover
-                        } else if mode.inline() {
-                            key.as_ref().and_then(|key| {
-                                let representative = key.representative_time(&this.settings, duration);
-                                let scrub = mode == PlaylistThumbnails::Inline
-                                    && this.playlist_previews.hover.as_ref().is_some_and(|h| h.id == item_id);
-                                let time = if scrub {
-                                    this.playlist_previews
-                                        .hover
-                                        .as_ref()
-                                        .map_or(representative, |h| duration * f64::from(h.fraction))
-                                } else {
-                                    representative
-                                };
-                                this.thumbnails
-                                    .for_playlist(&key.path, key.stream, key.count, time)
-                                    .cloned()
-                                    .or_else(|| {
-                                        if scrub { this.playlist_previews.scrub(key, time).cloned() } else { None }
-                                    })
-                                    .or_else(|| {
-                                        this.playlist_previews.inline_pair(
-                                            key,
-                                            representative,
-                                            duration * crate::engine::thumbnails::representative_fraction(&key.path),
-                                        )
-                                    })
-                            })
-                        } else {
-                            None
-                        };
-                        let hovered = this.playlist_hovered == Some(item_id) && this.menu.is_none() && !dragging;
-                        // GPUI reports hover only when the mouse moves. When a removal slides
-                        // another row under a still cursor, this check at paint time makes that
-                        // row hovered at once, so its remove button can be clicked right away.
-                        let marked_hovered = this.playlist_hovered == Some(item_id);
-                        let view = cx.entity().downgrade();
-                        let hover_sync = canvas(
-                            |b, window, _| window.insert_hitbox(b, gpui::HitboxBehavior::Normal),
-                            move |_, hitbox, window, cx| {
-                                let over = hitbox.is_hovered(window) && !cx.has_active_drag();
-                                if over == marked_hovered {
-                                    return;
-                                }
-                                cx.defer(move |cx| {
-                                    view.update(cx, |this, cx| {
-                                        if this.menu.is_some() {
-                                            return;
-                                        }
-                                        if over && this.playlist_hovered != Some(item_id) {
-                                            this.playlist_hovered = Some(item_id);
-                                            cx.notify();
-                                        } else if !over && this.playlist_hovered == Some(item_id) {
-                                            this.playlist_hovered = None;
-                                            cx.notify();
-                                        }
-                                    })
-                                    .ok();
-                                });
-                            },
-                        )
-                        .absolute()
-                        .size_full();
-                        let hover_playhead = this
-                            .playlist_previews
-                            .hover
-                            .as_ref()
-                            .filter(|h| hovered && mode.scrubbing() && this.dialog.is_none() && h.id == item_id)
-                            .and_then(|h| {
-                                if h.duration <= 0.0 {
-                                    return None;
-                                }
-                                let time = h.duration * f64::from(h.fraction);
-                                let preview = this
-                                    .thumbnails
-                                    .for_playlist(&h.key.path, h.key.stream, h.key.count, time)
-                                    .or_else(|| this.playlist_previews.scrub(&h.key, time));
-                                preview.map(|p| (p.time / h.duration).clamp(0.0, 1.0) as f32)
-                            });
-                        let playing = is_cur
-                            && this.player.is_active()
-                            && !this.player.paused()
-                            && this.player.with_state(|s| s.status != Status::Ended);
-                        let play = (hovered || is_cur).then(|| {
-                            this.icon_button(
-                                ("pl-play", item_id),
-                                if playing { Icon::Pause } else { Icon::Play },
-                                if playing { "Pause" } else { "Play" },
-                                t,
-                                move |this, ev, w, cx| {
-                                    if ev.is_right_click() {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    w.focus(&this.playlist_focus);
-                                    if let Some(index) = this.playlist.items.iter().position(|it| it.id == item_id) {
-                                        if this.playlist.current == Some(index) && this.player.is_active() {
-                                            this.player.toggle_pause();
-                                        } else {
-                                            this.play_index(index, w, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                },
-                                cx,
-                            )
-                            .size(px(22.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .into_any_element()
-                        });
-                        // Keep the play/pause button outside the preview area in every mode.
-                        let row_play = play;
-                        div()
-                            .id(("pl-row", item_id))
-                            .relative()
-                            .h(px(this.playlist_row_height()))
-                            .w_full()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded(px(6.))
-                            .when(is_cur, |d| d.bg(t.accent_soft))
-                            .when(selected && !is_cur, |d| d.bg(t.pressed))
-                            .hover(|s| s.bg(t.hover))
-                            .child(hover_sync)
-                            // Drawn over the row rather than as its own border, which
-                            // would push the icon and title over by a pixel.
-                            .when(selected && is_cur, |d| {
-                                d.child(div().absolute().inset_0().rounded(px(6.)).border_1().border_color(t.accent))
-                            })
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    if this.playlist_hovered != Some(item_id) {
-                                        this.playlist_hovered = Some(item_id);
-                                        cx.notify();
-                                    }
-                                } else {
-                                    if this.playlist_hovered == Some(item_id) {
-                                        this.playlist_hovered = None;
-                                        cx.notify();
-                                    }
-                                    if this.menu.is_none()
-                                        && this.playlist_previews.hover.as_ref().is_some_and(|h| h.id == item_id)
-                                    {
-                                        this.playlist_previews.hover = None;
-                                        cx.notify();
-                                    }
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .w(px(22.))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .text_color(t.text_dim)
-                                    .items_center()
-                                    .child(row_play.unwrap_or_else(|| {
-                                        if is_cur {
-                                            icon(Icon::Play, px(12.), t.accent).into_any_element()
-                                        } else {
-                                            div().child(format!("{}", i + 1)).into_any_element()
-                                        }
-                                    })),
-                            )
-                            .when(
-                                mode == PlaylistThumbnails::None
-                                    && (it.video_stream.is_some() || it.audio_stream.is_some()),
-                                |d| {
-                                    d.child(icon(
-                                        if it.video_stream.is_some() { Icon::Video } else { Icon::Audio },
-                                        px(14.),
-                                        t.text_dim,
-                                    ))
-                                },
-                            )
-                            .child(
-                                div()
-                                    .id(("pl-scrub", item_id))
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(can_scrub, |d| {
-                                        d.child(
-                                            canvas(move |b, _, _| measured.set(b), |_, _, _, _| {})
-                                                .absolute()
-                                                .size_full(),
-                                        )
-                                        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                                            if cx.has_active_drag() || this.menu.is_some() || this.dialog.is_some() {
-                                                return;
-                                            }
-                                            let Some(key) = key.clone() else {
-                                                return;
-                                            };
-                                            let b = bounds.get();
-                                            if !b.contains(&ev.position) || b.size.width <= px(0.) {
-                                                return;
-                                            }
-                                            let fraction = frac_in(b, ev.position, false);
-                                            this.playlist_previews.hover = Some(super::playlist_thumbnails::Hover {
-                                                id: item_id,
-                                                key,
-                                                duration,
-                                                fraction,
-                                                bounds: b,
-                                            });
-                                            this.refresh_playlist_hover(cx);
-                                            cx.notify();
-                                        }))
-                                        .on_hover(cx.listener(
-                                            move |this, hovered: &bool, _, cx| {
-                                                if !*hovered
-                                                    && this.menu.is_none()
-                                                    && this
-                                                        .playlist_previews
-                                                        .hover
-                                                        .as_ref()
-                                                        .is_some_and(|h| h.id == item_id)
-                                                {
-                                                    this.playlist_previews.hover = None;
-                                                    this.refresh_playlist_hover(cx);
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                    })
-                                    .when(mode.inline(), |d| {
-                                        d.child(
-                                            div()
-                                                .relative()
-                                                .w(px(72.))
-                                                .h(px(44.))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(image.is_none() && audio_preview.is_none(), |d| {
-                                                    d.rounded(px(4.)).bg(t.hover).child(icon(
-                                                        default_media_icon(it),
-                                                        px(20.),
-                                                        t.text_dim,
-                                                    ))
-                                                })
-                                                .when_some(image, |d, p| d.child(p.element(72., 44.)))
-                                                .when_some(audio_preview, |d, peaks| {
-                                                    d.child(waveform_thumbnail(peaks, t.accent))
-                                                })
-                                                .when(cached.audio && it.video_stream.is_some(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom_0()
-                                                            .right_0()
-                                                            .rounded(px(2.))
-                                                            .bg(rgba(0x000000b0))
-                                                            .p(px(2.))
-                                                            .child(waveform_badge(gpui::white())),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(13.))
-                                            .text_color(if failed {
-                                                t.text_disabled
-                                            } else if is_cur {
-                                                t.accent
-                                            } else {
-                                                t.text
-                                            })
-                                            .child(title),
-                                    )
-                                    .when(
-                                        (!mode.inline() && (cached.video || cached.audio))
-                                            || (it.video_stream.is_some() && it.has_subtitles),
-                                        |d| {
-                                            d.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(2.))
-                                                    .flex_none()
-                                                    .when(!mode.inline() && cached.video, |d| {
-                                                        d.child(icon(Icon::Video, px(12.), t.text_dim))
-                                                    })
-                                                    .when(!mode.inline() && cached.audio, |d| {
-                                                        d.child(waveform_badge(t.text_dim))
-                                                    })
-                                                    .when(it.video_stream.is_some() && it.has_subtitles, |d| {
-                                                        d.child(icon(Icon::Subtitles, px(12.), t.text_dim))
-                                                    }),
-                                            )
-                                        },
-                                    )
-                                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_dim).child(dur))
-                                    .when_some(hover_playhead, |d, f| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(f))
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(1.))
-                                                .bg(rgba(0x409cffff))
-                                                .shadow_sm(),
-                                        )
-                                    }),
-                            )
-                            .child(div().w(px(22.)).flex_none().when(hovered, |d| {
-                                d.child(
-                                    this.icon_button(
-                                        ("pl-remove", item_id),
-                                        Icon::Delete,
-                                        "Remove from playlist",
-                                        t,
-                                        move |this, ev, w, cx| {
-                                            if ev.is_right_click() {
-                                                return;
-                                            }
-                                            cx.stop_propagation();
-                                            w.focus(&this.playlist_focus);
-                                            this.remove_playlist_items(&[item_id], w, cx);
-                                        },
-                                        cx,
-                                    )
-                                    .size(px(22.))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                                )
-                            }))
-                            .when(dragging && drop_at == Some(i), |d| d.child(marker(true)))
-                            .when(dragging && i + 1 == count && drop_at == Some(count), |d| d.child(marker(false)))
-                            .when(!filter_active, |d| {
-                                d.on_drag(drag_value, move |d, grab, _, cx| {
-                                    let title = d.title.clone();
-                                    cx.new(|_| PlaylistDragPreview { title, theme: t, grab })
-                                })
-                            })
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
-                                if ev.is_right_click() {
-                                    return;
-                                }
-                                w.focus(&this.playlist_focus);
-                                let modifiers = ev.modifiers();
-                                let control = modifiers.control || modifiers.platform;
-                                let shift = modifiers.shift;
-                                let Some(index) = this.playlist.items.iter().position(|it| it.id == item_id) else {
-                                    return;
-                                };
-                                let visible = this.visible_playlist_indices(cx);
-                                this.playlist_selection.click_visible(
-                                    &this.playlist.items,
-                                    &visible,
-                                    index,
-                                    control,
-                                    shift,
-                                );
-                                if !control && !shift && ev.click_count() == 2 {
-                                    this.play_index(index, w, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
-                                    w.focus(&this.playlist_focus);
-                                    if !this.playlist_selection.contains(item_id) {
-                                        this.playlist_selection.single(item_id);
-                                    }
-                                    this.playlist_previews.pointer = Some(ev.position);
-                                    if this.playlist_previews.hover.as_ref().is_some_and(|h| h.id != item_id) {
-                                        this.playlist_previews.hover = None;
-                                    }
-                                    let Some(index) = this.playlist.items.iter().position(|it| it.id == item_id) else {
-                                        return;
-                                    };
-                                    let items = this.playlist_item_menu(index);
-                                    this.open_menu(items, ev.position, None, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(self.pl_scroll.clone())
-        .flex_1()
-        .pl_1()
-        .pr(px(super::widgets::SCROLLBAR_W))
-        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-            if this.playlist_filter_open
-                && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty())
-            {
-                return;
-            }
-            this.update_playlist_drop(ev.bounds, ev.event.position, cx);
-        }))
-        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PlaylistDrag>, window, cx| {
-            cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
-            if this.playlist_filter_open
-                && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty())
-            {
-                return;
-            }
-            let drag = ev.drag(cx);
-            let at = if drag.ids.len() > 1 && ev.bounds.contains(&ev.event.position) {
-                let scroll = this.pl_scroll.0.borrow().base_handle.offset().y;
-                let y = f32::from(ev.event.position.y - ev.bounds.top() - scroll) - LIST_PAD;
-                this.playlist.group_drop_gap(
-                    &drag.ids,
-                    drag.anchor,
-                    (y / this.playlist_row_height()).floor().max(0.0) as usize,
-                )
-            } else if drag.ids.len() == 1 {
-                this.update_playlist_drop(ev.bounds, ev.event.position, cx);
-                return;
-            } else {
-                None
-            };
-            if at != this.pl_drop {
-                this.pl_drop = at;
-                cx.notify();
-            }
-        }))
-        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-            let filtered = this.playlist_filter_open
-                && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty());
-            let at = if filtered {
-                this.playlist.items.len()
-            } else {
-                this.pl_drop.take().unwrap_or(this.playlist.items.len())
-            };
-            this.dropping = false;
-            let paths = paths.paths().to_vec();
-            this.enqueue_paths_at(at, paths, window, cx);
-            cx.stop_propagation();
-            cx.notify();
-        }))
-        .on_drop(cx.listener(|this, d: &PlaylistDrag, _, cx| {
-            let Some(at) = this.pl_drop.take() else {
-                return;
-            };
-            if d.ids.len() == 1 && !this.playlist_selection.contains(d.ids[0]) {
-                this.playlist_selection.single(d.ids[0]);
-            }
-            this.drop_playlist_items(&d.ids, at, cx);
-        }));
-
-        let body: AnyElement = if count == 0 && total_count == 0 {
-            div()
-                .id("empty-playlist-drop")
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(t.text_dim)
-                .text_size(px(13.))
-                .child(icon(Icon::Playlist, px(32.), t.text_disabled))
-                .child("The playlist is empty")
-                .child(div().text_size(px(12.)).child("Drop files here to add them"))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.dropping = false;
-                    this.pl_drop = None;
-                    this.enqueue_paths_at(0, paths.paths().to_vec(), window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .drag_over::<ExternalPaths>(|s, _, _, _| s)
-                .into_any_element()
-        } else if count == 0 {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(t.text_dim)
-                .child("No matching playlist items")
-                .into_any_element()
-        } else {
-            let bar = self.pl_scroll.0.borrow().base_handle.clone();
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(list.py_1())
-                .child(super::widgets::scrollbar("playlist-bar", &bar, t))
-                .into_any_element()
-        };
-
-        let playlist_bounds = self.playlist_bounds.clone();
-        div()
-            .id("playlist-panel")
-            .child(canvas(move |b, _, _| playlist_bounds.set(b), |_, _, _, _| {}).absolute().size_full())
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                this.playlist_previews.pointer = Some(ev.position);
-                this.update_playlist_autohide(window, cx);
-            }))
-            .relative()
-            .w(px(width))
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(t.surface)
-            .border_l_1()
-            .border_color(t.chrome_border)
-            .child(header)
-            .when_some(search_row, |d, row| d.child(row))
-            .child(
-                div()
-                    .id("playlist-list-focus")
-                    .track_focus(&self.playlist_focus)
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(body)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, w, cx| {
-                            w.focus(&this.playlist_focus);
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .when(unsaved, |d| d.child(self.playlist_unsaved_bar(cx)))
-            .child(
-                div()
-                    .id("playlist-resize")
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(5.))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            let start_x = f32::from(ev.position.x);
-                            let bounds = Rc::new(Cell::new(Bounds::new(point(px(0.), px(0.)), viewport)));
-                            this.drag = Some(Drag {
-                                bounds,
-                                vertical: false,
-                                last: 0.,
-                                on_change: Rc::new(move |this, fraction, _, _| {
-                                    this.settings.playlist_width =
-                                        (width + start_x - fraction * f32::from(viewport.width)).clamp(120., max_width);
-                                }),
-                                on_release: Some(Rc::new(|this, _, _, _| this.settings.save())),
-                            });
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let items = this.playlist_panel_menu();
-                    this.open_menu(items, ev.position, None, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
-                if this.menu.is_none() && this.playlist_previews.hover.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .into_any_element()
-    }
-
-    /// Under the playlist while it has changes that aren't saved.
-    fn playlist_unsaved_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let slot = self.playlist_library.active_slot();
-        let (text, can_save) = if slot.missing {
-            ("Changes not saved: the file is missing", false)
-        } else if slot.read_only {
-            ("Changes not saved: the file can't be written", false)
-        } else {
-            ("Some changes not saved", self.playlist_library.writable)
-        };
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .min_h(px(40.))
-            .py_1()
-            .border_t_1()
-            .border_color(t.chrome_border)
-            .bg(t.accent_soft)
-            .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.accent).child(text))
-            .when(can_save, |d| {
-                d.child(
-                    self.text_button(
-                        "playlist-save-changes",
-                        "Save",
-                        false,
-                        |this, _, _, cx| {
-                            this.save_playlist_workspace(cx);
-                            cx.notify();
-                        },
-                        cx,
-                    )
-                    .flex_none()
-                    .h(px(26.)),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The playlist's name in menus, with an asterisk for unsaved changes.
-    fn playlist_menu_label(&self, index: usize) -> String {
-        let label = self.playlist_library.slots[index].label();
-        if self.playlist_unsaved(index) { label + "*" } else { label }
-    }
-
-    /// Works out where a drag over the playlist would insert (between rows,
-    /// nearest gap to the pointer).
-    fn update_playlist_drop(&mut self, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = if bounds.contains(&pos) {
-            let scroll = self.pl_scroll.0.borrow().base_handle.offset().y;
-            let y = f32::from(pos.y - bounds.top() - scroll) - LIST_PAD;
-            Some(((y / self.playlist_row_height()).round().max(0.0) as usize).min(self.playlist.items.len()))
-        } else {
-            None
-        };
-        if at != self.pl_drop {
-            self.pl_drop = at;
-            cx.notify();
-        }
-    }
-
-    fn playlist_switch_menu(&self) -> Vec<M> {
-        self.playlist_library
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.open)
-            .map(|(index, _)| {
-                M::action(self.playlist_menu_label(index), move |this, w, cx| {
-                    this.switch_playlist_workspace(index, w, cx)
-                })
-                .selected(index == self.playlist_library.active)
-            })
-            .collect()
-    }
-
-    fn playlist_panel_menu(&self) -> Vec<M> {
-        let waveforms = vec![
-            M::action("Generate missing waveforms", |this, _, cx| this.generate_playlist_waveforms(None, true, cx)),
-            M::action("Regenerate audio waveforms", |this, _, cx| this.generate_playlist_waveforms(None, false, cx)),
-        ];
-        let closed = self
-            .playlist_library
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| !slot.open)
-            .map(|(index, _)| {
-                M::action(self.playlist_menu_label(index), move |this, w, cx| {
-                    this.switch_playlist_workspace(index, w, cx)
-                })
-            })
-            .collect();
-        let linked = self.playlist_library.active_slot().link.is_some();
-        vec![
-            M::submenu("Open saved playlist", closed),
-            M::action("New playlist…", |this, w, cx| {
-                this.show_dialog(super::dialogs::Dialog::NamePlaylist(false), w, cx)
-            }),
-            M::action("Duplicate playlist as…", |this, w, cx| {
-                this.show_dialog(super::dialogs::Dialog::DuplicatePlaylist, w, cx)
-            })
-            .enabled(self.playlist_library.writable),
-            M::action("Rename playlist…", |this, w, cx| {
-                this.show_dialog(super::dialogs::Dialog::NamePlaylist(true), w, cx)
-            }),
-            M::action(if linked { "Remove from list…" } else { "Delete playlist…" }, |this, w, cx| {
-                this.show_dialog(super::dialogs::Dialog::DeletePlaylist, w, cx)
-            })
-            .icon(Icon::Delete)
-            .enabled(self.playlist_library.can_delete()),
-            M::action("Auto save playlist", |this, _, cx| this.toggle_playlist_autosave(cx))
-                .checked(self.playlist_library.autosave())
-                .enabled(self.playlist_library.writable),
-            M::action("Save playlist state", |this, _, cx| this.save_playlist_workspace(cx))
-                .icon(Icon::Save)
-                .enabled(self.playlist_library.writable),
-            M::Separator,
-            M::action("Autohide playlist", |this, _, cx| {
-                this.settings.playlist_autohide = !this.settings.playlist_autohide;
-                this.playlist_autohide_open = true;
-                this.apply_settings(cx);
-            })
-            .checked(self.settings.playlist_autohide),
-            M::submenu("Waveforms", waveforms).enabled(self.settings.timeline_waveform),
-        ]
-    }
-
-    fn playlist_item_menu(&self, i: usize) -> Vec<M> {
-        let Some(item) = self.playlist.items.get(i) else {
-            return Vec::new();
-        };
-        let item_id = item.id;
-        let ids = if self.playlist_selection.contains(item_id) {
-            self.playlist_selection.ids(&self.playlist.items)
-        } else {
-            vec![item_id]
-        };
-        let count = ids.len();
-        let up = ids.clone();
-        let down = ids.clone();
-        let remove = ids.clone();
-        let mut v = vec![
-            M::action(if count > 1 { "Play this item" } else { "Play" }, move |this, w, cx| {
-                if let Some(index) = this.playlist.items.iter().position(|it| it.id == item_id) {
-                    this.play_index(index, w, cx);
-                }
-            })
-            .icon(Icon::Play),
-            M::action("Move Up", move |this, _, cx| this.move_playlist_items(&up, true, cx))
-                .icon(Icon::Up)
-                .enabled(self.playlist.can_move_selected(&ids, true)),
-            M::action("Move Down", move |this, _, cx| this.move_playlist_items(&down, false, cx))
-                .icon(Icon::Down)
-                .enabled(self.playlist.can_move_selected(&ids, false)),
-            M::action(if count > 1 { format!("Remove {count} items") } else { "Remove".into() }, move |this, w, cx| {
-                this.remove_playlist_items(&remove, w, cx)
-            })
-            .icon(Icon::Remove),
-        ];
-        let can_representative = self.playlist.items.iter().any(|it| {
-            ids.contains(&it.id)
-                && matches!(it.source, MediaSource::File(_))
-                && (it.video_stream.is_some() || !it.probed || it.duration.is_none())
-        });
-        let can_generate = self.settings.timeline_thumbnails && can_representative;
-        let can_waveform = self.settings.timeline_waveform
-            && self.playlist.items.iter().any(|it| {
-                ids.contains(&it.id)
-                    && matches!(it.source, MediaSource::File(_))
-                    && (it.audio_stream.is_some() || !it.probed || it.duration.is_none())
-            });
-        let waveform_missing = ids.clone();
-        let waveform_force = ids.clone();
-        let mut waveforms = vec![
-            M::action("Generate missing waveforms", move |this, _, cx| {
-                this.generate_playlist_waveforms(Some(&waveform_missing), true, cx)
-            })
-            .enabled(can_waveform),
-            M::action(
-                if count > 1 { "Regenerate waveforms for selected items" } else { "Regenerate audio waveform" },
-                move |this, _, cx| this.generate_playlist_waveforms(Some(&waveform_force), false, cx),
-            )
-            .enabled(can_waveform),
-        ];
-        if count > 1 {
-            let missing = ids.clone();
-            v.push(M::Separator);
-            let representatives = ids.clone();
-            v.push(
-                M::action("Generate missing playlist thumbnails for selected items", move |this, _, cx| {
-                    this.generate_playlist_representatives(Some(&representatives), cx)
-                })
-                .enabled(can_representative),
-            );
-            v.push(
-                M::action("Generate missing filmstrip thumbnails for selected items", move |this, _, cx| {
-                    this.generate_playlist_items(Some(&missing), true, cx)
-                })
-                .enabled(can_generate),
-            );
-            v.push(
-                M::action("Regenerate filmstrip thumbnails for selected items", move |this, _, cx| {
-                    this.generate_playlist_items(Some(&ids), false, cx)
-                })
-                .enabled(can_generate),
-            );
-            v.append(&mut waveforms);
-            return v;
-        }
-        if let MediaSource::File(p) = &item.source {
-            v.push(M::Separator);
-            let p = p.clone();
-            v.push(M::action("Show in File Manager", move |_, _, cx| cx.reveal_path(&p)).icon(Icon::OpenFolder));
-            let missing = ids.clone();
-            let representatives = ids.clone();
-            v.push(
-                M::action("Generate playlist thumbnail", move |this, _, cx| {
-                    this.generate_playlist_representatives(Some(&representatives), cx)
-                })
-                .enabled(can_representative),
-            );
-            v.push(
-                M::action("Generate missing filmstrip thumbnails", move |this, _, cx| {
-                    this.generate_playlist_items(Some(&missing), true, cx)
-                })
-                .enabled(can_generate),
-            );
-            v.push(
-                M::action("Regenerate filmstrip thumbnails", move |this, _, cx| {
-                    this.generate_playlist_items(Some(&ids), false, cx)
-                })
-                .enabled(can_generate),
-            );
-            v.append(&mut waveforms);
-            if let Some(key) =
-                self.playlist.items.get(i).and_then(|it| super::playlist_thumbnails::Key::new(it, &self.settings))
-            {
-                let time = self
-                    .playlist_previews
-                    .hover
-                    .as_ref()
-                    .filter(|h| h.key == key && self.playlist.items.get(i).is_some_and(|it| it.id == h.id))
-                    .and_then(|h| {
-                        let time = h.duration * f64::from(h.fraction);
-                        self.thumbnails
-                            .for_playlist(&key.path, key.stream, key.count, time)
-                            .or_else(|| self.playlist_previews.scrub(&key, time))
-                            .map(|p| p.time)
-                    });
-                let selection = key.selection_key();
-                let selected_key = key.clone();
-                v.push(
-                    M::action("Set current thumbnail as video thumbnail", move |this, _, cx| {
-                        if let Some(time) = time {
-                            this.settings.playlist_thumbnail_times.insert(selection.clone(), time);
-                            if let Some(preview) = this.playlist_previews.scrub(&selected_key, time).cloned() {
-                                this.playlist_previews.remember_selection(selected_key.clone(), time, preview);
-                            }
-                            this.settings.save();
-                            cx.notify();
-                        }
-                    })
-                    .enabled(time.is_some()),
-                );
-                if self.settings.playlist_thumbnail_times.contains_key(&key.selection_key()) {
-                    v.push(M::action("Reset video thumbnail", move |this, _, cx| {
-                        this.settings.playlist_thumbnail_times.remove(&key.selection_key());
-                        this.settings.save();
-                        cx.notify();
-                    }));
-                }
-            }
-        }
-        v
-    }
 }
 
 /// The window's root: the picture, with everything else on top of it as a
@@ -3050,20 +1489,17 @@ impl Render for PlayerView {
 impl PlayerView {
     /// Everything in the window but the picture (see [`Chrome`]).
     pub fn render_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.age_sub_images();
+        let stale = self.sub_images.age();
+        self.retire_images(stale);
+        self.theme_inputs(cx);
         let t = self.theme;
         let fullscreen = window.is_fullscreen();
         let client_decor = matches!(window.window_decorations(), Decorations::Client { .. }) && !fullscreen;
         let show_menubar = self.menubar_visible(window);
         let overlay_open = self.dialog.is_some() || self.menu.is_some() || self.editing_volume;
-        let playlist_filter_focused = self.playlist_shown()
-            && self.playlist_filter_open
-            && self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window));
-        let playlist_focused = self.playlist_shown() && self.playlist_focus.is_focused(window);
-        if !self.playlist_shown()
-            && (self.playlist_focus.is_focused(window)
-                || self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window)))
-        {
+        let filter_focused = self.playlist_filter_focused(window, cx);
+        let playlist_focused = self.playlist_focus.is_focused(window);
+        if !self.playlist_shown() && (playlist_focused || filter_focused) {
             window.focus(&self.focus);
         }
 
@@ -3071,16 +1507,7 @@ impl PlayerView {
         let main = div().relative().flex_1().min_h_0().flex().child(self.video_area(window, cx)).when(
             self.playlist_shown(),
             |d| {
-                let reserve = if fullscreen && self.controls_visible() {
-                    FULLSCREEN_CONTROL_BAR_H
-                        + if self.player.with_state(|st| self.thumbnails.has_previews(st, &self.settings, true)) {
-                            self.settings.visualization_height(true) as f32 + 2.
-                        } else {
-                            0.
-                        }
-                } else {
-                    0.
-                };
+                let reserve = if fullscreen && self.controls_visible() { self.overlay_controls_height() } else { 0. };
                 d.child(
                     div()
                         .flex_none()
@@ -3097,10 +1524,10 @@ impl PlayerView {
             .id("root")
             .key_context(if overlay_open {
                 "Overlay"
-            } else if playlist_filter_focused {
+            } else if self.playlist_shown() && self.playlist_filter_open && filter_focused {
                 // Text input must not inherit playback or DVD shortcuts.
                 "EditingText"
-            } else if playlist_focused {
+            } else if self.playlist_shown() && playlist_focused {
                 // Both: the player's shortcuts work here too, and the
                 // playlist's own (bound later) win where they overlap.
                 "Player Playlist"
@@ -3226,93 +1653,8 @@ impl PlayerView {
         if client_decor && !window.is_maximized() {
             root = root.child(self.resize_handles());
         }
-        if self.playlist_shown()
-            && self.dialog.is_none()
-            && !self.editing_volume
-            && !cx.has_active_drag()
-            && super::playlist_thumbnails::PlaylistPreviews::mode(&self.settings).side()
-            && let Some(h) = &self.playlist_previews.hover
-            && self.playlist.items.iter().any(|it| it.id == h.id)
-        {
-            let time = h.duration * f64::from(h.fraction);
-            if let Some(preview) = self
-                .thumbnails
-                .for_playlist(&h.key.path, h.key.stream, h.key.count, time)
-                .or_else(|| self.playlist_previews.scrub(&h.key, time))
-            {
-                let label = format_time(preview.time);
-                let preview = preview.clone();
-                let row_top = h.bounds.top();
-                let video_bounds = self.video_bounds.clone();
-                let control_bounds = self.control_bounds.clone();
-                let fullscreen_controls = fullscreen && self.controls_visible();
-                let playlist_overlay_width = if autohide {
-                    px(self
-                        .settings
-                        .playlist_width
-                        .clamp(120., (f32::from(window.viewport_size().width) - 120.).max(120.)))
-                } else {
-                    px(0.)
-                };
-                // Prepaint after the normal layout so the limit includes the actual
-                // visualization height, including adaptive sizing and fullscreen.
-                root = root.child(
-                    deferred(
-                        canvas(
-                            move |area, window, cx| {
-                                let video = video_bounds.get();
-                                let bottom =
-                                    if fullscreen_controls { control_bounds.get().top() } else { video.bottom() };
-                                let top = video.top().max(area.top()) + px(4.);
-                                let right = video.right() - playlist_overlay_width - px(6.);
-                                let width = px(246.).min(right - area.left() - px(4.));
-                                let height = px(159.).min(bottom - top - px(4.));
-                                if width < px(60.) || height < px(40.) {
-                                    return None;
-                                }
-                                let y = row_top.clamp(top, bottom - height - px(4.));
-                                let mut element = div()
-                                    .w(width)
-                                    .h(height)
-                                    .flex()
-                                    .flex_col()
-                                    .p(px(3.))
-                                    .rounded(px(5.))
-                                    .bg(Hsla { a: 1.0, ..t.popup })
-                                    .shadow_md()
-                                    .child(preview.element(f32::from(width - px(6.)), f32::from(height - px(24.))))
-                                    .child(
-                                        div()
-                                            .h(px(18.))
-                                            .text_center()
-                                            .text_size(px(12.))
-                                            .text_color(t.text)
-                                            .child(label.clone()),
-                                    )
-                                    .into_any_element();
-                                element.prepaint_as_root(
-                                    point(right - width, y),
-                                    size(gpui::AvailableSpace::Definite(width), gpui::AvailableSpace::Definite(height)),
-                                    window,
-                                    cx,
-                                );
-                                Some(element)
-                            },
-                            |_, element, window, cx| {
-                                if let Some(mut element) = element {
-                                    element.paint(window, cx);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .with_priority(5),
-                );
-            }
-        }
+        let controls_over_video = fullscreen && self.controls_visible();
+        root = root.children(self.playlist_side_preview(controls_over_video, window, cx));
         if let Some(m) = self.render_menu(window, cx) {
             root = root.child(m);
         }
@@ -3322,6 +1664,3 @@ impl PlayerView {
         root.into_any_element()
     }
 }
-
-#[allow(dead_code)]
-fn _assert_types(_: Hsla) {}

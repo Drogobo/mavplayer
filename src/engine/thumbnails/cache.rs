@@ -1,26 +1,22 @@
+//! The disk cache of thumbnail sets: JPEGs with an index, so that one picture
+//! can be read without the others.
 use super::{GenerationProgress, Thumbnail, ThumbnailSpec, generate};
 use crate::engine::EngineConfig;
-use anyhow::Context;
+use crate::engine::disk_cache::{self, SourceId, THUMBNAILS};
 use image::ImageFormat;
-use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use serde::Serialize;
+use std::fs;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
 
-const MAGIC: &[u8; 8] = b"MAVTHM03";
 const MAX_BYTES: u64 = 80 * 1024 * 1024;
-pub(crate) static CACHE_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct Key {
     revision: u32,
-    path: PathBuf,
-    size: u64,
-    modified: std::time::SystemTime,
+    #[serde(flatten)]
+    source: SourceId,
     stream: usize,
     count: u32,
     width: u32,
@@ -29,26 +25,12 @@ struct Key {
 
 impl Key {
     fn new(path: &Path, spec: ThumbnailSpec) -> anyhow::Result<Self> {
-        let path = path.canonicalize()?;
-        let meta = path.metadata()?;
-        anyhow::ensure!(meta.is_file(), "not a regular file");
-        Ok(Self {
-            revision: 3,
-            path,
-            size: meta.len(),
-            modified: meta.modified()?,
-            stream: spec.stream,
-            count: spec.count,
-            width: spec.width,
-            height: spec.height,
-        })
+        let ThumbnailSpec { stream, count, width, height } = spec;
+        Ok(Self { revision: 3, source: SourceId::of(path)?, stream, count, width, height })
     }
 
     fn file(&self, directory: &Path) -> anyhow::Result<PathBuf> {
-        // Stable FNV-1a filename; the complete key is checked on every read.
-        let bytes = serde_json::to_vec(self)?;
-        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-        Ok(directory.join("v3").join(format!("{hash:016x}.bin")))
+        Ok(THUMBNAILS.file(directory, &serde_json::to_vec(self)?))
     }
 }
 
@@ -72,29 +54,15 @@ pub fn load_or_generate(
     spec.validate()?;
     super::cancelled(stop)?;
     let key = Key::new(path, spec).ok();
-    {
-        if !force
-            && let Some(key) = &key
-            && let Ok(file) = key.file(directory)
-            && let Ok(thumbnails) = load(&file, key)
-        {
-            super::cancelled(stop)?;
-            if Key::new(path, spec).ok().as_ref() == Some(key) {
-                // Explicitly update last use; filesystem atime may be disabled.
-                if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
-                    let _ = handle.set_modified(SystemTime::now());
-                }
-                return Ok(thumbnails);
-            }
-        }
+    if !force && let Ok(thumbnails) = load_cached(path, spec, directory, None) {
+        super::cancelled(stop)?;
+        return Ok(thumbnails);
     }
     generating.store(true, Ordering::Relaxed);
     let thumbnails = generate(path, cfg, spec, stop, progress)?;
     super::cancelled(stop)?;
     if let Some(key) = &key {
         anyhow::ensure!(Key::new(path, spec).ok().as_ref() == Some(key), "source changed during thumbnail generation");
-        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        super::cancelled(stop)?;
         if let Err(err) = key.file(directory).and_then(|file| save(&file, key, &thumbnails, stop)) {
             log::debug!("thumbnail cache: {err}");
         }
@@ -130,19 +98,19 @@ pub fn load_cached(
     let file = key.file(directory)?;
     let result = load_selected(&file, &key, target)?;
     anyhow::ensure!(Key::new(path, spec)? == key, "source changed during cache read");
-    if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
-        let _ = handle.set_modified(SystemTime::now());
-    }
+    disk_cache::touch(&file);
     Ok(result)
 }
 
-/// Check the source identity and index without decoding any JPEGs.
+/// Whether there is an entry, without decoding any JPEGs. Asking counts as
+/// using it.
 pub fn cached(path: &Path, spec: ThumbnailSpec, directory: &Path) -> bool {
     (|| -> anyhow::Result<()> {
         spec.validate()?;
         let key = Key::new(path, spec)?;
-        let mut reader = BufReader::new(fs::File::open(key.file(directory)?)?);
-        read_index(&mut reader, &key)?;
+        let file = key.file(directory)?;
+        read_index(&mut BufReader::new(fs::File::open(&file)?), &key)?;
+        disk_cache::touch(&file);
         Ok(())
     })()
     .is_ok()
@@ -160,10 +128,6 @@ fn decode_jpeg(jpeg: Vec<u8>, key: &Key, time: f64) -> anyhow::Result<Thumbnail>
     Ok(Thumbnail { time, image })
 }
 
-fn load(file: &Path, key: &Key) -> anyhow::Result<Vec<Thumbnail>> {
-    load_selected(file, key, None)
-}
-
 #[derive(Clone, Copy)]
 struct IndexEntry {
     time: f64,
@@ -176,9 +140,8 @@ fn read_index(r: &mut BufReader<fs::File>, key: &Key) -> anyhow::Result<Vec<Inde
     anyhow::ensure!(file_len <= MAX_BYTES, "oversized cache file");
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
-    anyhow::ensure!(&magic == MAGIC, "unsupported cache format");
-    let stored: Key = serde_json::from_slice(&read_blob(r, 1024 * 1024)?)?;
-    anyhow::ensure!(&stored == key, "stale cache");
+    anyhow::ensure!(&magic == THUMBNAILS.magic, "unsupported cache format");
+    anyhow::ensure!(read_blob(r, 1024 * 1024)? == serde_json::to_vec(key)?, "stale cache");
     let count = read_u32(r)?;
     anyhow::ensure!(count > 0 && count <= super::MAX_THUMBNAILS, "invalid cache count");
     let mut index: Vec<IndexEntry> = Vec::with_capacity(count as usize);
@@ -268,9 +231,7 @@ pub fn stream_cached(
         done[i] = true;
     }
     anyhow::ensure!(Key::new(path, spec)? == key, "source changed during cache read");
-    if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
-        let _ = handle.set_modified(SystemTime::now());
-    }
+    disk_cache::touch(&file);
     Ok(())
 }
 
@@ -299,14 +260,9 @@ fn write_indexed(file: &Path, key: &Key, records: &[(f64, Vec<u8>)], stop: &Atom
         offset + records.iter().map(|(_, jpeg)| jpeg.len() as u64).sum::<u64>() <= MAX_BYTES,
         "cache entry too large"
     );
-    let parent = file.parent().context("invalid cache path")?;
-    create_private_dir(parent)?;
-    let temp = parent.join(format!(".tmp-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)));
-    let handle = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-    let result = (|| -> anyhow::Result<()> {
-        let mut w = BufWriter::new(handle);
-        w.write_all(MAGIC)?;
-        write_blob(&mut w, &metadata)?;
+    disk_cache::publish(file, stop, |w| {
+        w.write_all(THUMBNAILS.magic)?;
+        write_blob(w, &metadata)?;
         w.write_all(&u32::try_from(records.len())?.to_le_bytes())?;
         for (time, jpeg) in records {
             w.write_all(&time.to_le_bytes())?;
@@ -318,165 +274,55 @@ fn write_indexed(file: &Path, key: &Key, records: &[(f64, Vec<u8>)], stop: &Atom
             super::cancelled(stop)?;
             w.write_all(jpeg)?;
         }
-        w.flush()?;
-        anyhow::ensure!(w.get_ref().metadata()?.len() <= MAX_BYTES, "cache entry too large");
-        drop(w);
-        super::cancelled(stop)?;
-        // Same-directory rename prevents readers observing incomplete records.
-        fs::rename(&temp, file)?;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-/// Creates a cache folder (and any missing parents) readable only by the
-/// user: the entries hold pictures from their media and its full paths.
-/// Folders that already exist keep their permissions.
-pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Policy {
-    pub directory: PathBuf,
-    pub days: u32,
-    pub mb: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct Stats {
-    pub bytes: u64,
-    pub count: usize,
-}
-
-/// Only remove MavPlayer cache records, never arbitrary files in a chosen folder.
-/// Only the current indexed cache format is managed.
-pub fn maintain(policy: &Policy, clear: bool) -> anyhow::Result<Stats> {
-    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = Vec::new();
-    for (version, magic) in [
-        ("v3", MAGIC),
-        ("waveform-v1", crate::engine::waveform::MAGIC),
-        ("barcode-v1", super::barcode_cache::MAGIC),
-        (crate::engine::cover::DIRECTORY, crate::engine::cover::MAGIC),
-    ] {
-        let dir = policy.directory.join(version);
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str().and_then(|s| s.strip_suffix(".bin")) else { continue };
-            if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type()?.is_file() {
-                continue;
-            }
-            let Ok(mut file) = fs::File::open(entry.path()) else { continue };
-            let mut header = [0; 8];
-            if file.read_exact(&mut header).is_err() || &header != magic {
-                continue;
-            }
-            let meta = file.metadata()?;
-            entries.push((meta.modified()?, meta.len(), entry.path()));
-        }
-    }
-    entries.sort_by_key(|e| e.0);
-    let mut stats = Stats { bytes: entries.iter().map(|e| e.1).sum(), count: entries.len() };
-    let now = SystemTime::now();
-    for (modified, bytes, path) in entries {
-        let expired = policy.days != 0
-            && now.duration_since(modified).unwrap_or_default() >= Duration::from_secs(u64::from(policy.days) * 86400);
-        let oversized = policy.mb != 0 && stats.bytes > u64::from(policy.mb) * 1024 * 1024;
-        if clear || expired || oversized {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-            stats.bytes = stats.bytes.saturating_sub(bytes);
-            stats.count -= 1;
-        }
-    }
-    Ok(stats)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::disk_cache::tests::in_scratch;
+
+    fn pictures() -> Vec<Thumbnail> {
+        let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 50, 70, 255]));
+        [0., 10., 20.].map(|time| Thumbnail { time, image: image.clone() }).into()
+    }
 
     #[test]
     fn cache_only_lookup_selects_representative_and_rejects_changed_source() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "mavplayer-cache-test-{}-{}",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root)?;
-        let result = (|| -> anyhow::Result<()> {
+        in_scratch(|root| {
             let source = root.join("test.mp4");
             fs::write(&source, b"test media fingerprint")?;
             let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
             let key = Key::new(&source, spec)?;
-            let images: Vec<_> = [0., 10., 20.]
-                .into_iter()
-                .map(|time| Thumbnail {
-                    time,
-                    image: image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 50, 70, 255])),
-                })
-                .collect();
-            save(&key.file(&root)?, &key, &images, &AtomicBool::new(false))?;
-            assert!(cached(&source, spec, &root));
-            let representative = load_cached(&source, spec, &root, Some(8.))?;
+            save(&key.file(root)?, &key, &pictures(), &AtomicBool::new(false))?;
+            assert!(cached(&source, spec, root));
+            let representative = load_cached(&source, spec, root, Some(8.))?;
             assert_eq!(representative.len(), 1);
             assert_eq!(representative[0].time, 10.);
-            assert_eq!(load_cached(&source, spec, &root, Some(0.))?[0].time, 0.);
-            assert_eq!(load_cached(&source, spec, &root, Some(19.))?[0].time, 20.);
-            assert_eq!(load_cached(&source, spec, &root, None)?.len(), 3);
+            assert_eq!(load_cached(&source, spec, root, Some(0.))?[0].time, 0.);
+            assert_eq!(load_cached(&source, spec, root, Some(19.))?[0].time, 20.);
+            assert_eq!(load_cached(&source, spec, root, None)?.len(), 3);
             fs::write(&source, b"new contents of a different size")?;
-            assert!(!cached(&source, spec, &root));
-            assert!(load_cached(&source, spec, &root, None).is_err());
+            assert!(!cached(&source, spec, root));
+            assert!(load_cached(&source, spec, root, None).is_err());
             Ok(())
-        })();
-        let _ = fs::remove_dir_all(root);
-        result
+        })
     }
 
     #[test]
     fn indexed_cache_streams_requested_image_first_and_rejects_invalid_index() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "mavplayer-index-test-{}-{}",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root)?;
-        let result = (|| -> anyhow::Result<()> {
+        in_scratch(|root| {
             let source = root.join("test.mp4");
             fs::write(&source, b"media")?;
             let spec = ThumbnailSpec { stream: 0, count: 20, width: 8, height: 8 };
             let key = Key::new(&source, spec)?;
-            let file = key.file(&root)?;
+            let file = key.file(root)?;
             let stop = AtomicBool::new(false);
-            let images: Vec<_> = [0., 10., 20.]
-                .into_iter()
-                .map(|time| Thumbnail {
-                    time,
-                    image: image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 50, 70, 255])),
-                })
-                .collect();
-            save(&file, &key, &images, &stop)?;
+            save(&file, &key, &pictures(), &stop)?;
             let desired = AtomicU64::new(19.0f64.to_bits());
             let mut times = Vec::new();
-            stream_cached(&source, spec, &root, &desired, &stop, |thumb| {
+            stream_cached(&source, spec, root, &desired, &stop, |thumb| {
                 times.push(thumb.time);
                 desired.store(0.0f64.to_bits(), Ordering::Relaxed);
                 true
@@ -487,48 +333,12 @@ mod tests {
             assert_eq!(index.len(), 3);
             let index_offset = 16 + serde_json::to_vec(&key)?.len() as u64;
             drop(r);
-            let mut w = OpenOptions::new().write(true).open(&file)?;
+            let mut w = fs::OpenOptions::new().write(true).open(&file)?;
             w.seek(SeekFrom::Start(index_offset + 8))?;
             w.write_all(&u64::MAX.to_le_bytes())?;
             drop(w);
-            assert!(load_cached(&source, spec, &root, Some(10.)).is_err());
+            assert!(load_cached(&source, spec, root, Some(10.)).is_err());
             Ok(())
-        })();
-        let _ = fs::remove_dir_all(root);
-        result
-    }
-
-    #[test]
-    fn cleanup_preserves_unrelated_files_and_expires_old_records() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "mavplayer-cache-test-{}-{}",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let dir = root.join("v3");
-        fs::create_dir_all(&dir)?;
-        let result = (|| -> anyhow::Result<()> {
-            let old = dir.join("0000000000000001.bin");
-            let recent = dir.join("0000000000000002.bin");
-            let unrelated = dir.join("0000000000000003.bin");
-            fs::write(&old, MAGIC)?;
-            fs::write(&recent, MAGIC)?;
-            fs::write(&unrelated, b"unrelated")?;
-            OpenOptions::new()
-                .write(true)
-                .open(&old)?
-                .set_modified(SystemTime::now() - Duration::from_secs(8 * 86400))?;
-            let policy = Policy { directory: root.clone(), days: 7, mb: 0 };
-            let stats = maintain(&policy, false)?;
-            assert_eq!(stats.count, 1);
-            assert!(!old.exists());
-            assert!(recent.exists() && unrelated.exists());
-            assert_eq!(maintain(&policy, true)?.count, 0);
-            assert!(!recent.exists());
-            assert!(unrelated.exists());
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(root);
-        result
+        })
     }
 }

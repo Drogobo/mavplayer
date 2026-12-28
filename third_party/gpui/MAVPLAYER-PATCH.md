@@ -11,16 +11,48 @@ window to the tray while playback goes on, and to bring it back: GPUI ends its
 event loop when the last window *closes* on Linux and Windows, so the window
 must stay open, only unshown.
 
-- Wayland (`platform/linux/wayland/window.rs`): hiding attaches no buffer,
-  which unmaps the toplevel; `frame` then draws nothing (a buffer attached
-  while unmapped would map it without a configure). Showing sets the title,
-  app ID, minimum size and decoration mode again (an unmapped toplevel forgets
-  them), commits without a buffer and draws once the configure is
-  acknowledged, as for a new window. The state keeps the title and minimum
-  size for this.
-- X11: `UnmapWindow` / `MapWindow` (an unmapped window is withdrawn).
+- Wayland (`platform/linux/wayland/window.rs`): hiding destroys the toplevel
+  (`destroy_toplevel`) and attaches no buffer; `frame` then draws nothing.
+  Showing makes a new toplevel on the same surface (`create_toplevel`), sets
+  the title, app ID, minimum size, decoration mode, maximized and fullscreen,
+  commits without a buffer and draws once the configure is acknowledged, as
+  for a new window. The state keeps the title and minimum size for this.
+- X11: `UnmapWindow` / `MapWindow` (an unmapped window is withdrawn). `map`
+  sets `_NET_WM_STATE` first, so the window comes back maximized or fullscreen,
+  and position hints with static gravity keep it where it was
+  (`normal_bounds`).
 - Windows: `ShowWindowAsync` with `SW_HIDE` / `SW_SHOW`.
 - macOS: `orderOut:` / `makeKeyAndOrderFront:`.
+
+So that windows come back where they were, also in a later run:
+
+- `WindowOptions::session` and `Window::session_id` (Wayland,
+  `platform/linux/wayland/session.rs`): the compositor remembers the window's
+  place through `xdg-session-management-v1` (KWin 6.8 has it) and restores it.
+  A client can't ask for or choose a position otherwise. `wayland-protocols`
+  has the protocol but no bindings, so `wayland-scanner` makes them from
+  `protocols/xdg-session-management-v1.xml` (MIT). KWin remembers the
+  geometry a toplevel has when it goes, not the one to restore, so a fullscreen
+  one leaves fullscreen first (sent together, nothing is seen). A maximized one
+  leaves what is remembered alone instead: it goes back to where it was the last
+  time it went unmaximized. (Leaving maximized first started KWin's animation for
+  that, which outlasts the one of closing: the window flashed up again after
+  fading out.) So does a suspended (minimized) one, which would come back
+  minimized; `xdg_wm_base` is bound at version 6 for that state. Dropping the window flushes the
+  connection, as the event loop has ended by then when the app quits.
+- `WindowOptions::restore_position` (X11): the window manager is told to leave
+  the window at the origin of `window_bounds`. Positions are now those on screen:
+  events from the server are relative to the window manager's frame, and are
+  translated. `window_bounds` reports fullscreen, and the bounds to restore
+  rather than the maximized ones. Asking for maximized or fullscreen before the
+  window is mapped works (window managers ignore such requests).
+
+On Wayland, no frame is drawn before a window's first configure is acknowledged
+(`run_frame`). With `frame_waker` below, a view that asked for a redraw meanwhile
+had one drawn: KWin showed the window without its state for a moment, or, if it
+hadn't sent the configure yet, ended the connection with a protocol error. A
+window that was fullscreen from the start also gets its normal size back when it
+leaves fullscreen and the compositor leaves the size to it.
 
 It also adds `Window::activate_window_with_token(&str)`
 (`PlatformWindow::activate_with_token`, `activate` by default). A tray host

@@ -305,11 +305,8 @@ pub fn ass_to_plain(s: &str) -> String {
 /// ASS event line → text: skip the first 8 comma-separated fields.
 fn ass_event_text(line: &str) -> String {
     let line = line.strip_prefix("Dialogue:").unwrap_or(line);
-    let mut it = line.splitn(10, ',');
     // Decoder output: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
-    let parts: Vec<&str> = it.by_ref().collect();
-    let text = if parts.len() >= 9 { parts[8..].join(",") } else { line.to_string() };
-    ass_to_plain(&text)
+    ass_to_plain(line.splitn(9, ',').nth(8).unwrap_or(line))
 }
 
 /// A bitmap rectangle of a decoded subtitle, checked so its pixels can be read.
@@ -481,9 +478,10 @@ fn canvas_of(ctx: *mut ff::AVCodecContext, sess: &SessionCtx) -> (u32, u32) {
     if w > 0 && h > 0 {
         return (w as u32, h as u32);
     }
-    let v = sess.sub_canvas.load(Ordering::Relaxed);
-    let (vw, vh) = ((v >> 32) as u32, v as u32);
-    if vw > 0 { (vw, vh) } else { (720, 576) }
+    match sess.sub_canvas.get() {
+        (0, _) => (720, 576),
+        video => video,
+    }
 }
 
 pub fn run_decoder(
@@ -598,7 +596,7 @@ pub fn load_external_async(ctx: Arc<SessionCtx>, path: PathBuf, select: bool) {
     std::thread::Builder::new()
         .name("sub-load".into())
         .spawn(move || {
-            let cfg = ctx.controls.config.lock().clone();
+            let cfg = ctx.controls.config.get();
             match load_file(&path, &cfg) {
                 Ok(events) => {
                     if !ctx.alive() {
@@ -754,6 +752,12 @@ mod tests {
 
     fn text(start: f64, end: f64) -> SubEvent {
         SubEvent { start, end, content: SubContent::Text("x".into()) }
+    }
+
+    #[test]
+    fn ass_event_keeps_commas_in_its_text() {
+        assert_eq!(ass_event_text("0,0,Default,,0,0,0,,Well, yes, {\\i1}I do"), "Well, yes, I do");
+        assert_eq!(ass_event_text("no fields"), "no fields");
     }
 
     #[test]

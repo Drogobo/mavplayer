@@ -182,30 +182,11 @@ impl PlayerView {
                 .left_0()
                 .w_full()
                 .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.playlist_previews.pointer = Some(ev.position);
-                        this.close_menu(cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.playlist_previews.pointer = Some(ev.position);
-                        this.close_menu(cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.playlist_previews.pointer = Some(ev.position);
-                        this.close_menu(cx);
-                        cx.stop_propagation();
-                    }),
-                )
+                .on_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.playlist_previews.pointer = Some(ev.position);
+                    this.close_menu(cx);
+                    cx.stop_propagation();
+                }))
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .when(menu.timeline_settings, |d| {
                     d.on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {

@@ -20,12 +20,15 @@
 //! demuxer); the segment loop handles them and reading resumes.
 
 use super::av::{self, Dict, FormatCtx, IoSource, Packet, ff};
-use super::demux::{self, Component, stream_index};
+use super::demux::{self, stream_index};
 use super::spu::{Highlight, Overlay};
+use super::sync::PacketQueue;
+use super::tracks::Components;
 use super::types::*;
 use super::{LoadOptions, SeekRequest, SessionCtx};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
+use std::ops::ControlFlow;
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -271,9 +274,7 @@ impl Ifo {
 }
 
 const BLOCK: usize = 2048;
-/// Same back-pressure limits as files (see demux.rs).
-const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
-const MIN_FRAMES: usize = 25;
+/// Read-ahead in seconds; the other limits are those of files (demux.rs).
 const READ_AHEAD_SECS: f64 = 3.0;
 
 /// Something the reader stopped at for the segment loop to handle.
@@ -342,6 +343,8 @@ pub struct Nav {
     st: Mutex<State>,
     /// The UI pressed a button or called a menu: a still may be over.
     poked: AtomicBool,
+    /// When the disc last took such a command (see [`Nav::stopped_by_command`]).
+    commanded: Mutex<Option<Instant>>,
     pub overlay: Arc<Overlay>,
     disc_title: Option<String>,
     titles: u32,
@@ -351,20 +354,6 @@ pub struct Nav {
 
 fn err(dvd: *mut sys::dvdnav_t) -> String {
     unsafe { av::from_cstr(sys::dvdnav_err_to_string(dvd)) }.unwrap_or_else(|| "unknown error".into())
-}
-
-/// A language preference ("eng", "en", "English") as the two-letter code
-/// libdvdnav wants.
-fn iso639_1(pref: &str) -> Option<String> {
-    const CODES: &[&str] = &[
-        "en", "fr", "de", "es", "it", "pt", "ru", "ja", "zh", "ko", "nl", "sv", "no", "da", "fi", "pl", "cs", "hu",
-        "tr", "el", "he", "ar", "hi", "th", "uk", "ro", "bg", "hr", "sr", "vi", "id",
-    ];
-    let p = pref.trim().to_ascii_lowercase();
-    if p.len() == 2 && p.chars().all(|c| c.is_ascii_lowercase()) {
-        return Some(p);
-    }
-    CODES.iter().find(|c| language_matches(&p, c)).map(|c| c.to_string())
 }
 
 fn lang_code(v: u16) -> Option<String> {
@@ -389,7 +378,7 @@ impl Nav {
             // language from these.
             let sysl = system_languages();
             let pick =
-                |prefs: &[String]| prefs.iter().chain(sysl.iter()).find_map(|p| iso639_1(p)).map(|l| av::cstr(&l));
+                |prefs: &[String]| prefs.iter().chain(sysl.iter()).find_map(|p| language_code(p)).map(|l| av::cstr(&l));
             if let Some(l) = pick(&[]) {
                 sys::dvdnav_menu_language_select(dvd, l.as_ptr() as *mut c_char);
             }
@@ -433,6 +422,7 @@ impl Nav {
                 clut: None,
             }),
             poked: AtomicBool::new(false),
+            commanded: Mutex::new(None),
             overlay: Arc::new(Overlay::default()),
             disc_title,
             titles: n.max(0) as u32,
@@ -541,9 +531,19 @@ impl Nav {
         drop(g);
         log::debug!("DVD command {cmd:?}: {}", if ok { "ok" } else { "refused" });
         if !matches!(cmd, DvdCommand::Hover(..)) {
+            if ok {
+                *self.commanded.lock() = Some(Instant::now());
+            }
             self.poke();
         }
         ok
+    }
+
+    /// Whether the disc's program, which has just stopped, did so because of
+    /// a command. Some do when a menu is called at a moment they didn't
+    /// expect (after switching to another audio track, say).
+    fn stopped_by_command(&self) -> bool {
+        self.commanded.lock().take().is_some_and(|t| t.elapsed() < Duration::from_secs(5))
     }
 
     /// Updates the button highlight from libdvdnav; true if it changed.
@@ -790,8 +790,10 @@ impl Nav {
     /// Jumps to `t` seconds into the current title.
     fn seek(&self, t: f64) -> bool {
         let mut g = self.st.lock();
-        // A little early: the decoders skip ahead to the exact time.
-        let ticks = ((t - 0.4).max(0.0) * 90000.0) as u64;
+        // Early, and the decoders skip ahead to the exact time: libdvdnav goes
+        // by tables with an entry a second or so, and landed up to 0.6 s late
+        // when asked for 0.4 s before.
+        let ticks = ((t - 1.2).max(0.0) * 90000.0) as u64;
         let ok = unsafe { sys::dvdnav_jump_to_sector_by_time(g.dvd, ticks, 0) } == sys::OK;
         if ok {
             g.stash.clear();
@@ -1147,6 +1149,7 @@ enum Outcome {
     Aborted,
 }
 
+/// What to do once everything read has been played.
 #[derive(Clone, Copy, Debug)]
 enum After {
     Still(i32),
@@ -1157,16 +1160,40 @@ enum After {
 
 enum Phase {
     Reading,
-    /// Waiting until everything queued has been played.
+    /// Waiting (since then) until everything queued has been played.
     Draining(After, Instant),
-    /// Holding a still picture until this time (`None`: until a button).
-    Still(Option<Instant>),
+    /// Holding a still picture.
+    Still(StillTimer),
+}
+
+/// How long a still picture is held yet; the time paused doesn't count.
+struct StillTimer {
+    /// `None`: until a button is pressed.
+    left: Option<Duration>,
+    seen: Instant,
+}
+
+impl StillTimer {
+    /// `secs` as the disc gives it: 255 holds the picture for good.
+    fn new(secs: i32, now: Instant) -> Self {
+        Self { left: (0..255).contains(&secs).then(|| Duration::from_secs(secs as u64)), seen: now }
+    }
+
+    /// Takes in the time since it was last called; says whether it is up.
+    fn tick(&mut self, now: Instant, paused: bool) -> bool {
+        let passed = now - std::mem::replace(&mut self.seen, now);
+        let Some(left) = &mut self.left else { return false };
+        if !paused {
+            *left = left.saturating_sub(passed);
+        }
+        left.is_zero()
+    }
 }
 
 /// Plays a DVD with its menus, or one of its titles (`dvd://N`): the demux
 /// thread of such a session.
 pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, path: String, opts: &LoadOptions) {
-    let cfg = ctx.controls.config.lock().clone();
+    let cfg = ctx.controls.config.get();
     let (only, angle) = match &source {
         MediaSource::Dvd { title, angle, .. } => ((*title > 0).then_some(*title), *angle),
         _ => (None, 0),
@@ -1177,14 +1204,7 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, path: String, opts: &LoadO
     });
     let nav = match opened {
         Ok(n) => Arc::new(n),
-        Err(e) => {
-            if ctx.alive() {
-                let msg = e.to_string();
-                ctx.update_state(|st| st.status = Status::Error(msg.clone()));
-                ctx.emit(PlayerEvent::Error(msg));
-            }
-            return;
-        }
+        Err(e) => return ctx.fail(e.to_string()),
     };
     *ctx.nav.lock() = Some(nav.clone());
     *ctx.spu_overlay.lock() = Some(nav.overlay.clone());
@@ -1197,18 +1217,15 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, path: String, opts: &LoadO
         Some(t) => Some((t, opts.start_at)),
         None => opts.dvd_title.filter(|t| *t > 0 && nav.play_title(*t)).map(|t| (t, opts.start_at)),
     };
-    let mut first = true;
     while ctx.alive() {
         let seg = match open_segment(&ctx, &nav, &source) {
             Ok(s) => s,
             Err(e) => {
-                let msg = e.to_string();
-                ctx.update_state(|st| st.status = Status::Error(msg.clone()));
-                ctx.emit(PlayerEvent::Error(msg));
+                ctx.fail(e.to_string());
                 break;
             }
         };
-        let cfg = ctx.controls.config.lock().clone();
+        let cfg = ctx.controls.config.get();
         // Only if the title's own program didn't go somewhere else first.
         let start_at = resume
             .take()
@@ -1218,12 +1235,20 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, path: String, opts: &LoadO
         let outcome = if only.is_some_and(|t| seg.vm.domain != DvdDomain::Title || seg.vm.title != t) {
             Outcome::Ended
         } else {
-            play_segment(&ctx, &nav, seg, &cfg, first, start_at)
+            SegmentPlayer::start(&ctx, &nav, seg, &cfg, start_at).play()
         };
         match outcome {
-            Outcome::Next => first = false,
+            Outcome::Next => {}
             Outcome::Aborted => break,
             Outcome::Ended => {
+                if only.is_none() && nav.stopped_by_command() {
+                    // The viewer asked for something, not for the end: the
+                    // disc starts from the beginning.
+                    log::debug!("the disc stopped at a command: starting it again");
+                    continue;
+                }
+                // An earlier command isn't one to start again now.
+                nav.poked.store(false, Ordering::Release);
                 // A single title in a playlist hands over to the next item
                 // (unless the audio output already did).
                 let advanced = only.is_some() && (!ctx.is_current() || super::advance(&ctx));
@@ -1231,32 +1256,31 @@ pub fn run(ctx: Arc<SessionCtx>, source: MediaSource, path: String, opts: &LoadO
                     ctx.update_state(|st| st.status = Status::Ended);
                     ctx.emit(PlayerEvent::EndOfFile);
                 }
-                // Play (a seek to the start) or a menu/title command starts
-                // again (a single title from its start).
-                while ctx.alive() {
-                    // Release the request lock before performing potentially slow seeks.
-                    let request = ctx.seek_req.lock().take();
-                    if let Some(req) = request {
-                        ctx.seeking.store(false, Ordering::Release);
-                        nav.restart();
-                        // A single title goes to the time asked for.
-                        resume = only.map(|t| (t, Some(req.target)));
-                        break;
-                    }
-                    if nav.poked.swap(false, Ordering::AcqRel) {
-                        break;
-                    }
-                    let mut g = ctx.demux_lock.lock();
-                    ctx.demux_cv.wait_for(&mut g, Duration::from_millis(50));
+                if let Some(time) = wait_for_restart(&ctx, &nav) {
+                    // A single title goes to the time asked for.
+                    resume = only.map(|t| (t, Some(time)));
                 }
             }
         }
     }
-    ctx.vq.abort();
-    ctx.aq.abort();
-    ctx.sq.abort();
-    ctx.frames.abort();
-    ctx.abuf.abort();
+    ctx.abort_queues();
+}
+
+/// After the end, waits until something starts the disc again: play (a seek,
+/// whose time this returns), or a menu or title command.
+fn wait_for_restart(ctx: &SessionCtx, nav: &Nav) -> Option<f64> {
+    while ctx.alive() {
+        if let Some(req) = ctx.seeks.take(ctx.vq.serial()) {
+            ctx.seeks.end();
+            nav.restart();
+            return Some(req.target);
+        }
+        if nav.poked.swap(false, Ordering::AcqRel) {
+            break;
+        }
+        ctx.demuxer_wait(100, || ctx.demuxer_asked() || nav.poked.load(Ordering::Acquire));
+    }
+    None
 }
 
 /// Rewinds the demuxer after it stopped at an event; `discard` drops
@@ -1273,109 +1297,6 @@ fn reset_inner(inner: &FormatCtx, discard: bool) {
             }
         }
         ff::avformat_flush(ic);
-    }
-}
-
-fn flush_all(ctx: &SessionCtx) {
-    ctx.vq.flush();
-    ctx.aq.flush();
-    ctx.sq.flush();
-    ctx.subs.drop_open_ended();
-    ctx.abuf.flush(ctx.aq.serial());
-    ctx.set_seek_target(None);
-    ctx.frames.kick();
-}
-
-fn stop_component(ctx: &SessionCtx, kind: TrackKind, c: Component) {
-    match kind {
-        TrackKind::Audio => {
-            ctx.audio_active.store(false, Ordering::Release);
-            ctx.aq.flush();
-            ctx.abuf.flush(ctx.aq.serial());
-        }
-        TrackKind::Video => {
-            ctx.video_active.store(false, Ordering::Release);
-            ctx.vq.flush();
-            ctx.frames.clear();
-        }
-        TrackKind::Subtitle => {
-            ctx.sq.flush();
-            ctx.subs.clear_embedded();
-        }
-    }
-    c.stop();
-}
-
-struct Components {
-    video: Option<Component>,
-    audio: Option<Component>,
-    sub: Option<Component>,
-}
-
-impl Components {
-    fn slot(&mut self, kind: TrackKind) -> &mut Option<Component> {
-        match kind {
-            TrackKind::Video => &mut self.video,
-            TrackKind::Audio => &mut self.audio,
-            TrackKind::Subtitle => &mut self.sub,
-        }
-    }
-
-    /// Makes `kind` decode stream `target` (or nothing).
-    fn switch(
-        &mut self,
-        ctx: &Arc<SessionCtx>,
-        ic: &FormatCtx,
-        kind: TrackKind,
-        target: Option<usize>,
-        cfg: &EngineConfig,
-    ) {
-        let slot = self.slot(kind);
-        if slot.as_ref().map(|c| c.stream) == target {
-            return;
-        }
-        if let Some(c) = slot.take() {
-            stop_component(ctx, kind, c);
-        }
-        if let Some(i) = target {
-            match demux::start_component(ctx, ic, kind, i, cfg) {
-                Ok(c) => *slot = Some(c),
-                Err(e) => log::warn!("DVD {kind:?} stream: {e}"),
-            }
-        }
-    }
-
-    fn stop(self, ctx: &SessionCtx) {
-        for (kind, c) in
-            [(TrackKind::Video, self.video), (TrackKind::Audio, self.audio), (TrackKind::Subtitle, self.sub)]
-        {
-            if let Some(c) = c {
-                stop_component(ctx, kind, c);
-            }
-        }
-    }
-
-    /// Asks the decoders to finish what they have (before a still, a wait
-    /// or the end of a segment).
-    fn drain(&self, ctx: &SessionCtx) {
-        if self.video.is_some() {
-            ctx.video_finished.store(-1, Ordering::Release);
-            ctx.vq.put_drain();
-        }
-        if self.audio.is_some() {
-            ctx.audio_finished.store(-1, Ordering::Release);
-            ctx.aq.put_drain();
-        }
-        ctx.eof.store(true, Ordering::Release);
-    }
-
-    fn drained(&self, ctx: &SessionCtx) -> bool {
-        let audio = self.audio.is_none()
-            || (ctx.audio_finished.load(Ordering::Acquire) == ctx.aq.serial() && ctx.abuf.is_empty());
-        let video = self.video.is_none()
-            || !ctx.video_active.load(Ordering::Acquire)
-            || (ctx.video_finished.load(Ordering::Acquire) == ctx.vq.serial() && ctx.frames.len() == 0);
-        audio && video
     }
 }
 
@@ -1405,320 +1326,415 @@ fn route_subs(
     }
 }
 
-fn play_segment(
-    ctx: &Arc<SessionCtx>,
-    nav: &Arc<Nav>,
+/// Plays one segment of the disc.
+struct SegmentPlayer<'a> {
+    ctx: &'a Arc<SessionCtx>,
+    nav: &'a Nav,
     seg: Segment,
-    cfg: &EngineConfig,
-    first: bool,
-    start_at: Option<f64>,
-) -> Outcome {
-    // A clean slate for the new stream set.
-    flush_all(ctx);
-    ctx.frames.clear();
-    ctx.subs.clear_embedded();
-    nav.overlay.clear();
-    ctx.eof.store(false, Ordering::Release);
-    ctx.start_time.set(0.0);
-    ctx.duration.set(seg.info.duration);
-    // Shown until the new segment's clock runs (a silent still menu has none).
-    ctx.seek_display.set(0.0);
-    ctx.seeking.store(false, Ordering::Release);
-    nav.overlay.set_canvas(seg.vm.width, seg.vm.height);
-    for i in 0..seg.outer.nb_streams() {
-        unsafe { (*seg.outer.stream(i)).discard = ff::AVDiscard::AVDISCARD_ALL };
-    }
-    let domain = seg.vm.domain;
-    let info = seg.info.clone();
-    log::debug!(
-        "DVD segment: {domain:?} title {} ({:.0} s, {} audio, {} subpicture streams)",
-        seg.vm.title,
-        seg.vm.duration,
-        seg.vm.audio.len(),
-        seg.vm.spu.len()
-    );
+    cfg: &'a EngineConfig,
+    comps: Components,
+    selected: Selected,
+    /// The subtitles the user chose, if they did (`Some(None)`: none).
+    user_sub: Option<Option<usize>>,
+    /// As last reported to the UI.
+    dvd_state: DvdState,
+    pkt: Packet,
+    /// Latest timestamps queued (video, audio), for the read-ahead limit.
+    queued_to: [f64; 2],
+    held: HeldAudio,
+    /// Failed reads in a row.
+    read_errors: u32,
+}
 
-    let mut user_sub: Option<Option<usize>> = None;
-    let mut selected = Selected {
-        video: seg.video.map(TrackId::Stream),
-        audio: seg
+impl<'a> SegmentPlayer<'a> {
+    fn start(
+        ctx: &'a Arc<SessionCtx>,
+        nav: &'a Nav,
+        seg: Segment,
+        cfg: &'a EngineConfig,
+        start_at: Option<f64>,
+    ) -> Self {
+        // A clean slate for the new stream set.
+        ctx.flush_queues(None);
+        ctx.frames.clear();
+        ctx.subs.clear_embedded();
+        nav.overlay.clear();
+        ctx.eof.store(false, Ordering::Release);
+        ctx.start_time.set(0.0);
+        ctx.duration.set(seg.info.duration);
+        // Shown until the new segment's clock runs (a silent still menu has none).
+        ctx.seeks.end();
+        ctx.seeks.set_place(0.0);
+        nav.overlay.set_canvas(seg.vm.width, seg.vm.height);
+        for i in 0..seg.outer.nb_streams() {
+            unsafe { (*seg.outer.stream(i)).discard = ff::AVDiscard::AVDISCARD_ALL };
+        }
+        log::debug!(
+            "DVD segment at {:.0} ms: {:?} title {} ({:.0} s, {} audio, {} subpicture streams)",
+            crate::ms_since_start(),
+            seg.vm.domain,
+            seg.vm.title,
+            seg.vm.duration,
+            seg.vm.audio.len(),
+            seg.vm.spu.len()
+        );
+
+        let audio = seg
             .audio_for_phys(seg.vm.vm_audio)
-            .map(TrackId::Stream)
-            .or_else(|| info.tracks_of(TrackKind::Audio).next().map(|t| t.id)),
-        subtitle: None,
-    };
-    let (sub_stream, forced, shown) = route_subs(&seg, seg.vm.vm_spu, user_sub, cfg);
-    nav.overlay.forced_only.store(forced, Ordering::Release);
-    selected.subtitle = shown.map(TrackId::Stream);
+            .or_else(|| stream_index(seg.info.tracks_of(TrackKind::Audio).next().map(|t| t.id)));
+        let vm_spu = seg.vm.vm_spu;
+        let mut player = Self {
+            dvd_state: nav.dvd_state(seg.vm.domain),
+            selected: Selected { video: seg.video.map(TrackId::Stream), audio: None, subtitle: None },
+            ctx,
+            nav,
+            seg,
+            cfg,
+            comps: Components::default(),
+            user_sub: None,
+            pkt: Packet::new(),
+            queued_to: [f64::NAN; 2],
+            held: HeldAudio::default(),
+            read_errors: 0,
+        };
+        player.play_audio(audio);
+        player.decode(TrackKind::Video, player.seg.video);
+        player.route_subtitles(vm_spu);
 
-    let mut comps = Components { video: None, audio: None, sub: None };
-    comps.switch(ctx, &seg.outer, TrackKind::Audio, stream_index(selected.audio), cfg);
-    if comps.audio.is_none() {
-        selected.audio = None;
-    }
-    comps.switch(ctx, &seg.outer, TrackKind::Video, seg.video, cfg);
-    comps.switch(ctx, &seg.outer, TrackKind::Subtitle, sub_stream, cfg);
-
-    let paused = ctx.paused();
-    let mut dvd_state = nav.dvd_state(domain);
-    ctx.update_state(|st| {
-        st.media = Some(info.clone());
-        st.selected = selected.clone();
-        st.status = if paused { Status::Paused } else { Status::Playing };
-        // A single title is played like a file: no menu controls.
-        st.dvd = nav.only.is_none().then(|| dvd_state.clone());
-    });
-    if first {
-        log::debug!("startup: DVD navigation ready at {:.0} ms", crate::ms_since_start());
-    }
-    ctx.emit(PlayerEvent::Loaded);
-    if let Some(t) = start_at.filter(|t| *t > 0.5 && info.seekable) {
-        ctx.request_seek(SeekRequest { target: t, relative: false, precise: true, direction: 0, origin: 0.0 });
-    }
-
-    let mut phase = Phase::Reading;
-    let pkt = Packet::new();
-    // Latest timestamps queued (video, audio), for the read-ahead limit.
-    let mut queued_to = [f64::NAN; 2];
-    let mut held = HeldAudio::default();
-    let mut read_errors = 0;
-    loop {
-        if !ctx.alive() {
-            comps.stop(ctx);
-            return Outcome::Aborted;
+        let paused = ctx.paused();
+        ctx.update_state(|st| {
+            st.media = Some(player.seg.info.clone());
+            st.selected = player.selected.clone();
+            st.status = if paused { Status::Paused } else { Status::Playing };
+            // A single title is played like a file: no menu controls.
+            st.dvd = nav.only.is_none().then(|| player.dvd_state.clone());
+        });
+        ctx.emit(PlayerEvent::Loaded);
+        if let Some(t) = start_at.filter(|t| *t > 0.5 && player.seg.info.seekable) {
+            ctx.seek_to(t);
         }
+        player
+    }
 
-        // Track switches from the UI.
-        let switches: Vec<_> = std::mem::take(&mut *ctx.switch_req.lock());
-        if !switches.is_empty() {
-            let pos = ctx.position();
-            for (kind, id) in switches {
-                let target = match kind {
-                    TrackKind::Subtitle => {
-                        user_sub = Some(stream_index(id));
-                        let (s, forced, shown) = route_subs(&seg, nav.st.lock().vm_spu, user_sub, cfg);
-                        nav.overlay.forced_only.store(forced, Ordering::Release);
-                        selected.subtitle = shown.map(TrackId::Stream);
-                        s
-                    }
-                    TrackKind::Audio => {
-                        let t = stream_index(id);
-                        if let Some(l) = t.and_then(|i| seg.logical_audio(i)) {
-                            nav.set_audio(l);
-                        }
-                        selected.audio = id;
-                        t
-                    }
-                    TrackKind::Video => stream_index(id),
-                };
-                comps.switch(ctx, &seg.outer, kind, target, cfg);
+    fn play(mut self) -> Outcome {
+        let mut phase = Phase::Reading;
+        let outcome = loop {
+            if !self.ctx.alive() {
+                break Outcome::Aborted;
             }
-            let sel = selected.clone();
-            ctx.update_state(|st| st.selected = sel);
-            ctx.emit(PlayerEvent::TracksChanged);
-            if info.seekable {
-                ctx.request_seek(SeekRequest {
-                    target: pos,
-                    relative: false,
-                    precise: true,
-                    direction: 0,
-                    origin: 0.0,
-                });
+            let switches = std::mem::take(&mut *self.ctx.switch_req.lock());
+            if !switches.is_empty() {
+                self.switch_tracks(switches);
             }
-        }
-
-        // Seeks (titles only).
-        // Release the request lock before performing potentially slow seeks.
-        let request = ctx.seek_req.lock().take();
-        if let Some(req) = request {
-            let dur = ctx.duration.get();
-            let target = req.target.clamp(0.0, (dur - 0.5).max(0.0));
-            if info.seekable && nav.seek(target) {
-                reset_inner(&seg.inner, true);
-                flush_all(ctx);
-                ctx.set_seek_target(req.precise.then_some(target));
-                ctx.vclk.set(target, ctx.vq.serial());
-                ctx.eof.store(false, Ordering::Release);
-                queued_to = [f64::NAN; 2];
+            if self.ctx.seeks.take(self.ctx.vq.serial()).is_some_and(|req| self.seek(req)) {
                 phase = Phase::Reading;
-                if ctx.paused() {
-                    ctx.show_one.store(true, Ordering::Release);
-                    ctx.frames.kick();
-                }
-                if comps.video.is_none() || !ctx.video_active.load(Ordering::Acquire) {
-                    ctx.seeking.store(false, Ordering::Release);
-                }
-                ctx.update_state(|st| {
-                    if st.status == Status::Ended {
-                        st.status = if ctx.paused() { Status::Paused } else { Status::Playing };
-                    }
-                });
-            } else {
-                ctx.seeking.store(false, Ordering::Release);
-                ctx.update_state(|st| st.seeking = false);
             }
-            ctx.wake();
-        }
+            self.follow_disc();
+            let next = match phase {
+                Phase::Reading => self.read(),
+                Phase::Draining(after, since) => self.finish_playing(after, since),
+                Phase::Still(timer) => ControlFlow::Continue(self.hold_still(timer)),
+            };
+            match next {
+                ControlFlow::Continue(p) => phase = p,
+                ControlFlow::Break(outcome) => break outcome,
+            }
+        };
+        // Stopping the decoders stops the clocks: keep the position shown.
+        let pos = self.ctx.position();
+        self.comps.stop(self.ctx);
+        self.ctx.seeks.set_place(pos);
+        outcome
+    }
 
-        // What the disc's program changed.
-        let ch = nav.take_changes();
+    /// Makes `kind` decode `stream` (or nothing). Says whether it does.
+    fn decode(&mut self, kind: TrackKind, stream: Option<usize>) -> bool {
+        if let Err(e) = self.comps.switch(self.ctx, &self.seg.outer, kind, stream, self.cfg) {
+            log::warn!("DVD {kind:?} stream: {e}");
+        }
+        self.comps.stream(kind) == stream
+    }
+
+    fn play_audio(&mut self, stream: Option<usize>) {
+        self.decode(TrackKind::Audio, stream);
+        self.selected.audio = self.comps.stream(TrackKind::Audio).map(TrackId::Stream);
+    }
+
+    /// Decodes the subtitles the user or the disc chose (`vm_spu`: the
+    /// disc's choice). Says whether anything changed for the UI.
+    fn route_subtitles(&mut self, vm_spu: i32) -> bool {
+        let (stream, forced, shown) = route_subs(&self.seg, vm_spu, self.user_sub, self.cfg);
+        self.nav.overlay.forced_only.store(forced, Ordering::Release);
+        let before = (self.comps.stream(TrackKind::Subtitle), self.selected.subtitle);
+        let decoded = self.decode(TrackKind::Subtitle, stream);
+        self.selected.subtitle = shown.filter(|_| decoded).map(TrackId::Stream);
+        before != (self.comps.stream(TrackKind::Subtitle), self.selected.subtitle)
+    }
+
+    fn report_tracks(&self) {
+        self.ctx.update_state(|st| st.selected = self.selected.clone());
+        self.ctx.emit(PlayerEvent::TracksChanged);
+    }
+
+    /// Track switches from the UI.
+    fn switch_tracks(&mut self, switches: Vec<(TrackKind, Option<TrackId>)>) {
+        let pos = self.ctx.position();
+        for (kind, id) in switches {
+            let stream = stream_index(id);
+            match kind {
+                TrackKind::Subtitle => {
+                    self.user_sub = Some(stream);
+                    let vm_spu = self.nav.st.lock().vm_spu;
+                    self.route_subtitles(vm_spu);
+                }
+                TrackKind::Audio => {
+                    if let Some(l) = stream.and_then(|i| self.seg.logical_audio(i)) {
+                        self.nav.set_audio(l);
+                    }
+                    self.play_audio(stream);
+                }
+                TrackKind::Video => {
+                    self.decode(TrackKind::Video, stream);
+                    self.selected.video = self.comps.stream(TrackKind::Video).map(TrackId::Stream);
+                }
+            }
+        }
+        self.report_tracks();
+        if self.seg.info.seekable {
+            self.ctx.seek_to(pos);
+        }
+    }
+
+    /// Seeks (titles only). Says whether reading goes on from there.
+    fn seek(&mut self, req: SeekRequest) -> bool {
+        let ctx = self.ctx;
+        let target = req.target.clamp(0.0, (ctx.duration.get() - 0.5).max(0.0));
+        if !self.seg.info.seekable || !self.nav.seek(target) {
+            ctx.seeks.end();
+            ctx.wake();
+            return false;
+        }
+        reset_inner(&self.seg.inner, true);
+        self.queued_to = [f64::NAN; 2];
+        ctx.seeked(target, req.slack == 0.0, self.comps.video_plays(ctx));
+        true
+    }
+
+    /// Takes in what the disc's program changed.
+    fn follow_disc(&mut self) {
+        let ch = self.nav.take_changes();
         if let Some(c) = ch.clut {
-            nav.overlay.set_clut(&c);
-            nav.overlay.refresh(&ctx.subs);
+            self.nav.overlay.set_clut(&c);
+            self.nav.overlay.refresh(&self.ctx.subs);
         }
         let mut tracks_changed = false;
-        if let Some(a) = ch.audio
-            && let Some(i) = seg.audio_for_phys(a)
-            && comps.audio.as_ref().map(|c| c.stream) != Some(i)
+        if let Some(i) = ch.audio.and_then(|a| self.seg.audio_for_phys(a))
+            && self.comps.stream(TrackKind::Audio) != Some(i)
         {
-            comps.switch(ctx, &seg.outer, TrackKind::Audio, Some(i), cfg);
-            selected.audio = comps.audio.as_ref().map(|c| TrackId::Stream(c.stream));
+            self.play_audio(Some(i));
             tracks_changed = true;
         }
-        if let Some(s) = ch.spu
-            && user_sub.is_none()
-        {
-            let (stream, forced, shown) = route_subs(&seg, s, None, cfg);
-            nav.overlay.forced_only.store(forced, Ordering::Release);
-            if comps.sub.as_ref().map(|c| c.stream) != stream || selected.subtitle != shown.map(TrackId::Stream) {
-                comps.switch(ctx, &seg.outer, TrackKind::Subtitle, stream, cfg);
-                selected.subtitle = shown.map(TrackId::Stream);
-                tracks_changed = true;
-            }
+        if let Some(vm_spu) = ch.spu.filter(|_| self.user_sub.is_none()) {
+            tracks_changed |= self.route_subtitles(vm_spu);
         }
         if tracks_changed {
-            let sel = selected.clone();
-            ctx.update_state(|st| st.selected = sel);
-            ctx.emit(PlayerEvent::TracksChanged);
+            self.report_tracks();
         }
         if ch.nav {
-            if nav.update_highlight() {
-                nav.overlay.refresh(&ctx.subs);
-                ctx.wake();
+            if self.nav.update_highlight() {
+                self.nav.overlay.refresh(&self.ctx.subs);
+                self.ctx.wake();
             }
-            let s = nav.dvd_state(domain);
-            if s != dvd_state && nav.only.is_none() {
-                dvd_state = s.clone();
-                ctx.update_state(|st| st.dvd = Some(s));
-                ctx.wake();
+            let s = self.nav.dvd_state(self.seg.vm.domain);
+            if s != self.dvd_state && self.nav.only.is_none() {
+                self.dvd_state = s.clone();
+                self.ctx.update_state(|st| st.dvd = Some(s));
+                self.ctx.wake();
             }
         }
+    }
 
-        match phase {
-            Phase::Reading => {
-                if read_ahead_full(ctx, &comps, &queued_to) {
-                    update_buffering(ctx, comps.audio.is_some());
-                    let mut g = ctx.demux_lock.lock();
-                    ctx.demux_cv.wait_for(&mut g, Duration::from_millis(10));
-                    continue;
-                }
-                let r = unsafe { ff::av_read_frame(seg.inner.0, pkt.0) };
-                if r >= 0 {
-                    read_errors = 0;
-                    route_packet(ctx, nav, &seg, &comps, &pkt, &mut queued_to, &mut held);
-                    update_buffering(ctx, comps.audio.is_some());
-                    continue;
-                }
-                if r == ff::AVERROR_EXIT || !ctx.alive() {
-                    comps.stop(ctx);
-                    return Outcome::Aborted;
-                }
-                let pending = nav.take_pending();
-                reset_inner(&seg.inner, matches!(pending, Some(Pending::Hop)));
-                let after = match pending {
-                    Some(Pending::Hop) => {
-                        // A jump: drop everything on its way to the screen.
-                        ctx.seek_display.set(ctx.position());
-                        flush_all(ctx);
-                        nav.overlay.clear();
-                        queued_to = [f64::NAN; 2];
-                        continue;
-                    }
-                    Some(Pending::Still(n)) => After::Still(n),
-                    Some(Pending::Wait) => After::WaitSkip,
-                    Some(Pending::SegmentEnd { immediate: true }) => {
-                        comps.stop(ctx);
-                        return Outcome::Next;
-                    }
-                    Some(Pending::SegmentEnd { immediate: false }) => After::Next,
-                    Some(Pending::Stop) => After::End,
-                    Some(Pending::Error(e)) => {
-                        log::warn!("DVD read error: {e}");
-                        ctx.emit(PlayerEvent::Warning(format!("DVD read error: {e}")));
-                        After::End
-                    }
-                    None => {
-                        // A demuxer hiccup rather than an event: retry a few times.
-                        read_errors += 1;
-                        if read_errors < 50 {
-                            continue;
-                        }
-                        After::End
-                    }
-                };
-                held.release(ctx, &comps, None);
-                comps.drain(ctx);
-                phase = Phase::Draining(after, Instant::now());
-            }
-            Phase::Draining(after, since) => {
-                update_buffering(ctx, comps.audio.is_some());
-                if nav.only.is_some() && matches!(after, After::End) {
-                    super::preload_next(ctx);
-                }
-                let poked_still = matches!(after, After::Still(_)) && nav.poked.swap(false, Ordering::AcqRel);
-                // Paused or stuck decoders: don't wait forever.
-                let since = if ctx.paused() { Instant::now() } else { since };
-                if poked_still {
-                    ctx.eof.store(false, Ordering::Release);
-                    phase = Phase::Reading;
-                    continue;
-                }
-                if !comps.drained(ctx) && since.elapsed() < Duration::from_secs(15) {
-                    phase = Phase::Draining(after, since);
-                    let mut g = ctx.demux_lock.lock();
-                    ctx.demux_cv.wait_for(&mut g, Duration::from_millis(10));
-                    continue;
-                }
-                match after {
-                    After::Still(n) => {
-                        let until = (0..255).contains(&n).then(|| Instant::now() + Duration::from_secs(n as u64));
-                        phase = Phase::Still(until);
-                    }
-                    After::WaitSkip => {
-                        nav.wait_skip();
-                        ctx.eof.store(false, Ordering::Release);
-                        phase = Phase::Reading;
-                    }
-                    After::Next => {
-                        comps.stop(ctx);
-                        return Outcome::Next;
-                    }
-                    After::End => {
-                        comps.stop(ctx);
-                        return Outcome::Ended;
-                    }
-                }
-            }
-            Phase::Still(until) => {
-                update_buffering(ctx, comps.audio.is_some());
-                if nav.poked.swap(false, Ordering::AcqRel) {
-                    ctx.eof.store(false, Ordering::Release);
-                    phase = Phase::Reading;
-                    continue;
-                }
-                // The still's timer stops while paused.
-                let until = until.map(|u| if ctx.paused() { u + Duration::from_millis(10) } else { u });
-                if until.is_some_and(|u| Instant::now() >= u) {
-                    nav.still_skip();
-                    ctx.eof.store(false, Ordering::Release);
-                    phase = Phase::Reading;
-                    continue;
-                }
-                phase = Phase::Still(until);
-                let mut g = ctx.demux_lock.lock();
-                ctx.demux_cv.wait_for(&mut g, Duration::from_millis(10));
-            }
+    /// Whether the UI asked for something, a DVD command included.
+    fn asked(&self) -> bool {
+        self.ctx.demuxer_asked() || self.nav.st.lock().nav_changed
+    }
+
+    fn report_buffering(&self) {
+        if self.ctx.is_current()
+            && let Some(mut st) = self.ctx.shared.state.try_lock()
+        {
+            self.comps.report_buffering(self.ctx, &mut st);
         }
+    }
+
+    /// Reads a packet, or waits while enough are queued.
+    fn read(&mut self) -> ControlFlow<Outcome, Phase> {
+        let ctx = self.ctx;
+        if self.read_ahead_full() {
+            self.report_buffering();
+            ctx.demuxer_wait(if ctx.paused() { 100 } else { 40 }, || self.asked());
+            return ControlFlow::Continue(Phase::Reading);
+        }
+        let r = unsafe { ff::av_read_frame(self.seg.inner.0, self.pkt.0) };
+        if r >= 0 {
+            self.read_errors = 0;
+            self.route_packet();
+            // (Not before reading: right after a jump nothing is queued yet,
+            // which isn't worth telling.)
+            self.report_buffering();
+            return ControlFlow::Continue(Phase::Reading);
+        }
+        if r == ff::AVERROR_EXIT || !ctx.alive() {
+            return ControlFlow::Break(Outcome::Aborted);
+        }
+        let pending = self.nav.take_pending();
+        reset_inner(&self.seg.inner, matches!(pending, Some(Pending::Hop)));
+        let after = match pending {
+            Some(Pending::Hop) => {
+                // A jump: drop everything on its way to the screen.
+                ctx.seeks.set_place(ctx.position());
+                ctx.flush_queues(None);
+                self.nav.overlay.clear();
+                self.queued_to = [f64::NAN; 2];
+                return ControlFlow::Continue(Phase::Reading);
+            }
+            Some(Pending::Still(n)) => After::Still(n),
+            Some(Pending::Wait) => After::WaitSkip,
+            Some(Pending::SegmentEnd { immediate: true }) => return ControlFlow::Break(Outcome::Next),
+            Some(Pending::SegmentEnd { immediate: false }) => After::Next,
+            Some(Pending::Stop) => After::End,
+            Some(Pending::Error(e)) => {
+                log::warn!("DVD read error: {e}");
+                ctx.emit(PlayerEvent::Warning(format!("DVD read error: {e}")));
+                After::End
+            }
+            None => {
+                // A demuxer hiccup rather than an event: retry a few times.
+                self.read_errors += 1;
+                if self.read_errors < 50 {
+                    return ControlFlow::Continue(Phase::Reading);
+                }
+                After::End
+            }
+        };
+        self.held.release(ctx, &self.comps, None);
+        self.comps.drain(ctx);
+        ControlFlow::Continue(Phase::Draining(after, Instant::now()))
+    }
+
+    /// The still or wait is over: reads on.
+    fn read_on(&self) -> Phase {
+        self.ctx.eof.store(false, Ordering::Release);
+        Phase::Reading
+    }
+
+    /// Waits until everything queued has been played (since `since`), then
+    /// does what comes `after`.
+    fn finish_playing(&mut self, after: After, since: Instant) -> ControlFlow<Outcome, Phase> {
+        let ctx = self.ctx;
+        self.report_buffering();
+        if self.nav.only.is_some() && matches!(after, After::End) {
+            super::preload_next(ctx);
+        }
+        if matches!(after, After::Still(_)) && self.nav.poked.swap(false, Ordering::AcqRel) {
+            return ControlFlow::Continue(self.read_on());
+        }
+        // Stuck decoders: don't wait forever (but as long as it is paused).
+        let paused = ctx.paused();
+        let since = if paused { Instant::now() } else { since };
+        if !self.comps.drained(ctx) && since.elapsed() < Duration::from_secs(15) {
+            ctx.demuxer_wait(if paused { 100 } else { 10 }, || self.asked());
+            return ControlFlow::Continue(Phase::Draining(after, since));
+        }
+        match after {
+            After::Still(secs) => ControlFlow::Continue(Phase::Still(StillTimer::new(secs, Instant::now()))),
+            After::WaitSkip => {
+                self.nav.wait_skip();
+                ControlFlow::Continue(self.read_on())
+            }
+            After::Next => ControlFlow::Break(Outcome::Next),
+            After::End => ControlFlow::Break(Outcome::Ended),
+        }
+    }
+
+    fn hold_still(&mut self, mut timer: StillTimer) -> Phase {
+        let ctx = self.ctx;
+        self.report_buffering();
+        let paused = ctx.paused();
+        if self.nav.poked.swap(false, Ordering::AcqRel) {
+            return self.read_on();
+        }
+        if timer.tick(Instant::now(), paused) {
+            self.nav.still_skip();
+            return self.read_on();
+        }
+        let ms = match timer.left {
+            Some(left) if !paused => left.as_millis().clamp(1, 100) as u64,
+            _ => 100,
+        };
+        ctx.demuxer_wait(ms, || self.asked() || self.nav.poked.load(Ordering::Acquire));
+        Phase::Still(timer)
+    }
+
+    /// Queues the packet just read for its decoder, on the segment's timeline.
+    fn route_packet(&mut self) {
+        let ctx = self.ctx;
+        let p = self.pkt.0;
+        let oi = unsafe {
+            let ist = self.seg.inner.stream((*p).stream_index as usize);
+            let Some(&oi) = self.seg.ids.get(&(*ist).id) else {
+                ff::av_packet_unref(p);
+                return;
+            };
+            let itb = (*ist).time_base;
+            let to90k = |ts: i64| ff::av_rescale_q(ts, itb, ff::AVRational { num: 1, den: 90000 });
+            let off = self.nav.offset_for((*p).pos);
+            if (*p).pts != av::NOPTS {
+                (*p).pts = to90k((*p).pts) + off;
+            }
+            if (*p).dts != av::NOPTS {
+                (*p).dts = to90k((*p).dts) + off;
+            }
+            if (*p).duration > 0 {
+                (*p).duration = to90k((*p).duration);
+            }
+            (*p).stream_index = oi as c_int;
+            oi
+        };
+        let pkt = self.pkt.take();
+        let t = if pkt.pts() != av::NOPTS { pkt.pts() as f64 / 90000.0 } else { f64::NAN };
+        match self.comps.kind_of(oi) {
+            Some(TrackKind::Video) => {
+                if t.is_finite() {
+                    self.queued_to[0] = t;
+                }
+                ctx.vq.put(pkt);
+            }
+            Some(TrackKind::Audio) => {
+                if t.is_finite() {
+                    self.queued_to[1] = t;
+                }
+                self.held.release(ctx, &self.comps, Some(&pkt));
+                self.held.pkt = Some((pkt, oi, ctx.aq.serial()));
+            }
+            Some(TrackKind::Subtitle) => ctx.sq.put(pkt),
+            None => {}
+        }
+    }
+
+    /// Enough is buffered: stop reading for now.
+    fn read_ahead_full(&self) -> bool {
+        let ctx = self.ctx;
+        if ctx.queued_bytes() > demux::MAX_QUEUE_BYTES {
+            return true;
+        }
+        let pos = ctx.master_clock();
+        let enough = |q: &PacketQueue, active: bool, to: f64| {
+            let far = !pos.is_finite() || !to.is_finite() || to - pos > READ_AHEAD_SECS;
+            !active || (q.len() > demux::MIN_FRAMES && far)
+        };
+        enough(&ctx.vq, self.comps.video_plays(ctx), self.queued_to[0])
+            && enough(&ctx.aq, self.comps.has(TrackKind::Audio), self.queued_to[1])
     }
 }
 
@@ -1740,14 +1756,14 @@ impl HeldAudio {
     /// Queues the held packet (if still current), its timestamps first
     /// corrected from those of `next`, the packet that follows it.
     fn release(&mut self, ctx: &SessionCtx, comps: &Components, next: Option<&Packet>) {
-        let Some((mut pkt, stream, serial)) = self.pkt.take() else { return };
-        if serial != ctx.aq.serial() || comps.audio.as_ref().map(|c| c.stream) != Some(stream) {
+        let Some((pkt, stream, serial)) = self.pkt.take() else { return };
+        if serial != ctx.aq.serial() || comps.stream(TrackKind::Audio) != Some(stream) {
             return;
         }
         if let Some(next) = next {
             unsafe { fix_audio_timestamps(pkt.0, next.0) };
         }
-        ctx.aq.put(pkt.take());
+        ctx.aq.put(pkt);
     }
 }
 
@@ -1765,91 +1781,27 @@ unsafe fn fix_audio_timestamps(p: *mut ff::AVPacket, next: *const ff::AVPacket) 
     }
 }
 
-/// Queues a demuxed packet for its decoder, on the segment's timeline.
-fn route_packet(
-    ctx: &SessionCtx,
-    nav: &Nav,
-    seg: &Segment,
-    comps: &Components,
-    pkt: &Packet,
-    queued_to: &mut [f64; 2],
-    held: &mut HeldAudio,
-) {
-    unsafe {
-        let p = pkt.0;
-        let ist = seg.inner.stream((*p).stream_index as usize);
-        let Some(&oi) = seg.ids.get(&(*ist).id) else {
-            ff::av_packet_unref(p);
-            return;
-        };
-        let itb = (*ist).time_base;
-        let to90k = |ts: i64| ff::av_rescale_q(ts, itb, ff::AVRational { num: 1, den: 90000 });
-        let off = nav.offset_for((*p).pos);
-        if (*p).pts != av::NOPTS {
-            (*p).pts = to90k((*p).pts) + off;
-        }
-        if (*p).dts != av::NOPTS {
-            (*p).dts = to90k((*p).dts) + off;
-        }
-        if (*p).duration > 0 {
-            (*p).duration = to90k((*p).duration);
-        }
-        (*p).stream_index = oi as c_int;
-        let t = if (*p).pts != av::NOPTS { (*p).pts as f64 / 90000.0 } else { f64::NAN };
-        let mut pkt = Packet(ff::av_packet_alloc());
-        ff::av_packet_move_ref(pkt.0, p);
-        if comps.video.as_ref().is_some_and(|c| c.stream == oi) {
-            if t.is_finite() {
-                queued_to[0] = t;
-            }
-            ctx.vq.put(pkt.take());
-        } else if comps.audio.as_ref().is_some_and(|c| c.stream == oi) {
-            if t.is_finite() {
-                queued_to[1] = t;
-            }
-            held.release(ctx, comps, Some(&pkt));
-            held.pkt = Some((pkt, oi, ctx.aq.serial()));
-        } else if comps.sub.as_ref().is_some_and(|c| c.stream == oi) {
-            ctx.sq.put(pkt.take());
-        }
-    }
-}
-
-/// Enough is buffered: stop reading for now.
-fn read_ahead_full(ctx: &SessionCtx, comps: &Components, queued_to: &[f64; 2]) -> bool {
-    let total = ctx.vq.bytes() + ctx.aq.bytes() + ctx.sq.bytes();
-    if total > MAX_QUEUE_BYTES {
-        return true;
-    }
-    let pos = ctx.master_clock();
-    let ahead = |q: &super::sync::PacketQueue, active: bool, to: f64| {
-        !active || (q.len() > MIN_FRAMES && (!pos.is_finite() || !to.is_finite() || to - pos > READ_AHEAD_SECS))
-    };
-    let video = comps.video.is_some() && ctx.video_active.load(Ordering::Acquire);
-    ahead(&ctx.vq, video, queued_to[0]) && ahead(&ctx.aq, comps.audio.is_some(), queued_to[1])
-}
-
-fn update_buffering(ctx: &SessionCtx, has_audio: bool) {
-    if ctx.is_current()
-        && let Some(mut st) = ctx.shared.state.try_lock()
-    {
-        let empty = super::demux::starved(ctx, has_audio);
-        st.buffering = empty && !ctx.paused();
-        st.seeking = ctx.seeking.load(Ordering::Acquire);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn language_codes() {
-        assert_eq!(iso639_1("eng").as_deref(), Some("en"));
-        assert_eq!(iso639_1("de").as_deref(), Some("de"));
-        assert_eq!(iso639_1("French").as_deref(), Some("fr"));
+    fn disc_language_codes() {
         assert_eq!(lang_code(u16::from_be_bytes(*b"FR")).as_deref(), Some("fr"));
         assert_eq!(lang_code(0xffff), None);
+    }
+
+    #[test]
+    fn still_timer_stops_while_paused() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut t = StillTimer::new(2, t0);
+        assert!(!t.tick(at(1500), false));
+        assert!(!t.tick(at(9000), true));
+        assert!(!t.tick(at(9400), false));
+        assert!(t.tick(at(9500), false));
+        assert!(StillTimer::new(0, t0).tick(t0, false));
+        assert!(!StillTimer::new(255, t0).tick(at(1_000_000), false));
     }
 
     #[test]

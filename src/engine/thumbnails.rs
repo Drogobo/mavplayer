@@ -25,10 +25,7 @@ pub const MAX_THUMBNAILS: u32 = 480;
 
 /// Stable variation per file: avoid identical intro frames across episodes.
 pub fn representative_fraction(path: &Path) -> f64 {
-    let hash = path
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+    let hash = super::disk_cache::fnv1a(path.to_string_lossy().as_bytes());
     0.03 + 0.05 * (hash % 10001) as f64 / 10000.0
 }
 
@@ -68,7 +65,30 @@ pub fn sample_count(duration: f64) -> u32 {
     }
 }
 
+impl Thumbnail {
+    /// The same picture with red and blue swapped (extracted and cached ones
+    /// are RGBA), as GPUI draws it. For worker threads.
+    pub fn into_bgra(mut self) -> Self {
+        let pixels: &mut [u8] = self.image.as_mut();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        self
+    }
+}
+
 impl ThumbnailSpec {
+    /// The previews of the timeline and the playlist. (The size is part of
+    /// the cache's keys.)
+    pub fn preview(stream: usize, count: u32) -> Self {
+        Self { stream, count, width: 240, height: 135 }
+    }
+
+    /// One picture of the same kind, standing for the whole file.
+    pub fn single(self) -> Self {
+        Self { count: 1, ..self }
+    }
+
     pub fn validate(self) -> anyhow::Result<()> {
         anyhow::ensure!((1..=MAX_THUMBNAILS).contains(&self.count), "invalid thumbnail count");
         anyhow::ensure!((1..=512).contains(&self.width) && (1..=512).contains(&self.height), "invalid thumbnail size");
@@ -80,9 +100,10 @@ impl ThumbnailSpec {
     }
 }
 
-#[allow(dead_code)] // Also useful for consumers of the raw thumbnail set.
-pub fn nearest(thumbnails: &[Thumbnail], time: f64) -> Option<&Thumbnail> {
-    thumbnails.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+/// Which of `items` is closest to `time`, going by the `time_of` each.
+pub fn nearest<T>(items: &[T], time_of: impl Fn(&T) -> f64, time: f64) -> Option<usize> {
+    let distance = |item: &T| (time_of(item) - time).abs();
+    (0..items.len()).min_by(|a, b| distance(&items[*a]).total_cmp(&distance(&items[*b])))
 }
 
 fn cancelled(stop: &AtomicBool) -> anyhow::Result<()> {
@@ -341,8 +362,8 @@ mod tests {
             Thumbnail { time: 2.0, image: RgbaImage::new(1, 1) },
             Thumbnail { time: 9.0, image: RgbaImage::new(1, 1) },
         ];
-        assert_eq!(nearest(&thumbs, 6.0).unwrap().time, 9.0);
-        assert!(nearest(&[], 0.0).is_none());
+        assert_eq!(nearest(&thumbs, |t| t.time, 6.0), Some(1));
+        assert_eq!(nearest(&[], |t: &Thumbnail| t.time, 0.0), None);
     }
 }
 

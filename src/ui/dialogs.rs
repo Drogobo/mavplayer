@@ -1,23 +1,24 @@
 //! Modal dialogs (Preferences' pages are in `preferences.rs`): effects, media info, open URL / disc, etc.
 
+use super::fields::Field;
 use super::keymap::{self, Command};
 use super::menu::MenuItem as M;
 use super::player::{ModalDragOrigin, PlayerView};
 use super::preferences::Page;
-use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, parse_time, scrollbar};
+use super::widgets::{SCROLLBAR_W, format_size, format_time, icon, scrollbar};
 use crate::engine::{self, AudioFx, EQ_BANDS, TrackKind, VideoAdjust, disc};
 use crate::icons::Icon;
 use crate::playlist;
-use crate::settings::{BUNDLED_SUB_FONT_FAMILY, DEFAULT_SUB_FONT_FAMILY};
+use crate::settings::BUNDLED_SUB_FONT_FAMILY;
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
+    AnyElement, ClickEvent, Context, CursorStyle, Div, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
     Resource, SharedString, Window, canvas, deferred, div, img, prelude::*, px, relative,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dialog {
     Settings(Page),
-    Effects(usize),
+    Effects(EffectsTab),
     MediaInfo,
     OpenUrl,
     NamePlaylist(bool),
@@ -30,7 +31,17 @@ pub enum Dialog {
     Integrate,
 }
 
-const EFFECT_TABS: &[&str] = &["Equalizer", "Audio Effects", "Picture", "Synchronization"];
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EffectsTab {
+    Equalizer,
+    Audio,
+    Picture,
+    Sync,
+}
+
+const EFFECTS_TABS: [EffectsTab; 4] = [EffectsTab::Equalizer, EffectsTab::Audio, EffectsTab::Picture, EffectsTab::Sync];
+/// Their names, in the same order.
+const EFFECTS_TAB_NAMES: [&str; 4] = ["Equalizer", "Audio Effects", "Picture", "Synchronization"];
 
 /// The category list of a tabbed dialog.
 pub(super) struct Tabs<'a> {
@@ -74,60 +85,42 @@ impl PlayerView {
         self.options_scroll.set_offset(gpui::Point::default());
         match d {
             Dialog::OpenUrl => {
-                let input = self.input("url", "https://… or a file path", window, cx);
                 let clip =
                     cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| t.contains("://") && !t.contains('\n'));
-                input.update(cx, |i, cx| i.set_text(clip.unwrap_or_default(), cx));
-                window.focus(&input.focus_handle(cx));
+                self.edit_input(Field::Url, clip.unwrap_or_default(), window, cx);
             }
             Dialog::NamePlaylist(rename) => {
-                let input = self.input("playlist_name", "Playlist name", window, cx);
-                let name = if rename {
-                    self.playlist_library.name().to_owned()
-                } else {
-                    self.playlist_library.suggested_name("Playlist")
-                };
-                input.update(cx, |i, cx| i.set_text(name, cx));
-                window.focus(&input.focus_handle(cx));
+                let library = &self.playlist_library;
+                let name = if rename { library.name().to_owned() } else { library.suggested_name("Playlist") };
+                self.edit_input(Field::PlaylistName, name, window, cx);
             }
             Dialog::DuplicatePlaylist => {
-                let input = self.input("playlist_name", "Playlist name", window, cx);
                 let name = self.playlist_library.suggested_name(&format!("{} copy", self.playlist_library.name()));
-                input.update(cx, |i, cx| i.set_text(name, cx));
-                window.focus(&input.focus_handle(cx));
+                self.edit_input(Field::PlaylistName, name, window, cx);
             }
             Dialog::JumpTo => {
-                let input = self.input("jump", "h:mm:ss, mm:ss, seconds or 1h2m3s", window, cx);
-                let now = format_time(self.player.position());
-                input.update(cx, |i, cx| i.set_text(now, cx));
-                window.focus(&input.focus_handle(cx));
+                self.edit_input(Field::JumpTo, format_time(self.player.position()), window, cx);
             }
             Dialog::Settings(page) => {
-                for (k, v, ph) in [
-                    ("audio_langs", self.settings.audio_langs.clone(), "e.g. en, ja"),
-                    ("sub_langs", self.settings.sub_langs.clone(), "e.g. en, fr"),
-                    ("sub_charset", self.settings.sub_charset.clone(), "auto (e.g. CP1251, Shift_JIS)"),
-                    ("sub_font_family", self.settings.sub_font_family.clone(), DEFAULT_SUB_FONT_FAMILY),
+                for (field, value) in [
+                    (Field::AudioLangs, self.settings.audio_langs.clone()),
+                    (Field::SubLangs, self.settings.sub_langs.clone()),
+                    (Field::SubCharset, self.settings.sub_charset.clone()),
+                    (Field::SubFont, self.settings.sub_font_family.clone()),
                 ] {
-                    let i = self.input(k, ph, window, cx);
-                    i.update(cx, |i, cx| i.set_text(v, cx));
+                    self.input(field, window, cx).update(cx, |i, cx| i.set_text(value, cx));
                 }
                 self.refresh_audio_devices(cx);
                 self.capturing_key = None;
                 if page == Page::Shortcuts {
-                    let input = self.input("shortcut_search", "Search commands or keys", window, cx);
-                    input.update(cx, |i, cx| i.set_text(String::new(), cx));
+                    self.edit_input(Field::ShortcutSearch, String::new(), window, cx);
                     self.shortcut_note = None;
-                    window.focus(&input.focus_handle(cx));
                 } else {
                     window.focus(&self.focus);
                 }
             }
             Dialog::OpenDisc => {
-                // Read the first drive (again: the disc may have changed).
-                if let Some(d) = disc::optical_drives().first() {
-                    self.scan_disc(d.path.clone(), cx);
-                }
+                self.watch_drives(cx);
                 window.focus(&self.focus);
             }
             _ => window.focus(&self.focus),
@@ -145,6 +138,37 @@ impl PlayerView {
             });
         })
         .detach();
+    }
+
+    /// Lists the disc drives while the Open Disc dialog is open, and reads the
+    /// first one (again: the disc may have changed). In the background: a
+    /// drive that is spinning up or gone can take a while to answer.
+    fn watch_drives(&mut self, cx: &mut Context<Self>) {
+        self.disc_drives = None;
+        self.disc_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let drives = cx.background_executor().spawn(async { disc::optical_drives() }).await;
+                let open = this.update(cx, |v, cx| {
+                    if v.dialog != Some(Dialog::OpenDisc) {
+                        return false;
+                    }
+                    if v.disc_drives.is_none()
+                        && let Some(first) = drives.first()
+                    {
+                        v.scan_disc(first.path.clone(), cx);
+                    }
+                    if v.disc_drives.as_ref() != Some(&drives) {
+                        v.disc_drives = Some(drives);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(open, Ok(true)) {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            }
+        }));
     }
 
     fn scan_disc(&mut self, path: String, cx: &mut Context<Self>) {
@@ -186,84 +210,6 @@ impl PlayerView {
             Some(n) => self.play_dvd_title(path, n, window, cx),
             None => self.open_dvd_auto(path, window, cx),
         }
-    }
-
-    pub fn on_input_submit(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.inputs.get(key).map(|i| i.read(cx).text()).unwrap_or_default();
-        match key {
-            "url" => {
-                let t = text.trim().to_string();
-                if !t.is_empty() {
-                    self.close_dialog(window, cx);
-                    self.open_sources(playlist::sources_for_arg(&t), window, cx);
-                }
-            }
-            "playlist_name" => {
-                if let Some(Dialog::NamePlaylist(rename)) = self.dialog {
-                    self.name_playlist_workspace(text.trim().to_owned(), rename, window, cx);
-                } else if self.dialog == Some(Dialog::DuplicatePlaylist) {
-                    self.duplicate_playlist_workspace(text.trim().to_owned(), window, cx);
-                }
-            }
-            "jump" => match parse_time(&text) {
-                Some(secs) => {
-                    self.close_dialog(window, cx);
-                    self.player.seek(secs, false, true);
-                }
-                None => self.osd("Couldn't understand that time", cx),
-            },
-            "volume" => self.finish_volume_edit(true, window, cx),
-            // Enter in a subtitle font field commits it without closing Preferences.
-            "sub_font_family" => {
-                // Valid values were already applied by on_input_changed.
-                cx.notify();
-            }
-            "playlist_filter" => self.playlist_focus_list(window, cx),
-            "shortcut_search" => {}
-            _ => self.close_dialog(window, cx),
-        }
-    }
-
-    pub fn on_input_changed(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        let text = self.inputs.get(key).map(|i| i.read(cx).text()).unwrap_or_default();
-        match key {
-            "playlist_filter" => {
-                self.pl_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
-                self.playlist_previews.hover = None;
-                self.refresh_playlist_hover(cx);
-                cx.notify();
-                return;
-            }
-            "shortcut_search" => {
-                self.modal_scroll.set_offset(gpui::Point::default());
-                cx.notify();
-                return;
-            }
-            "audio_langs" => self.settings.audio_langs = text,
-            "sub_langs" => self.settings.sub_langs = text,
-            "sub_charset" => self.settings.sub_charset = text,
-            "sub_font_family" => {
-                // An incomplete name is only a draft: don't replace the active font
-                // or write settings.json on every keystroke.
-                let family = text.trim();
-                // An empty field explicitly selects the default subtitle font.
-                // Only complete installed family names (or empty input) are saved.
-                if (family.is_empty() || super::render::installed_subtitle_font(family, cx))
-                    && self.settings.sub_font_family != family
-                {
-                    self.settings.sub_font_family = family.to_owned();
-                    self.settings.sub_font_weight =
-                        super::render::subtitle_weight_supported(family, self.settings.sub_font_weight);
-                    self.apply_settings(cx);
-                } else {
-                    // Refresh the inline validation message without saving.
-                    cx.notify();
-                }
-                return;
-            }
-            _ => return,
-        }
-        self.player.set_config(self.engine_config());
     }
 
     // ───────────────────────── building blocks ─────────────────────────
@@ -614,7 +560,7 @@ impl PlayerView {
         self.row(label, desc, self.toggle(format!("tg-{id}"), on, f, cx))
     }
 
-    /// A dropdown button; choosing an option calls `f(index)`.
+    /// A dropdown button; choosing an option calls `f` with its value.
     pub(super) fn choice<T: Clone + PartialEq + 'static>(
         &self,
         id: &str,
@@ -702,27 +648,6 @@ impl PlayerView {
             .into_any_element()
     }
 
-    pub(super) fn input_box(&self, key: &'static str) -> AnyElement {
-        self.input_box_width(key, 220.)
-    }
-
-    fn input_box_width(&self, key: &'static str, width: f32) -> AnyElement {
-        let t = self.theme;
-        let Some(e) = self.inputs.get(key).cloned() else { return div().into_any_element() };
-        div()
-            .w(px(width))
-            .h(px(30.))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded(px(7.))
-            .bg(t.surface_alt)
-            .border_1()
-            .border_color(t.border)
-            .child(e)
-            .into_any_element()
-    }
-
     fn tabs(&self, Tabs { names, groups, current, make }: Tabs, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut col = div()
@@ -774,11 +699,7 @@ impl PlayerView {
     pub fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.dialog?;
         self.dialog_viewport = window.viewport_size();
-        // Keep text input colours in sync with the theme.
         let t = self.theme;
-        for e in self.inputs.values() {
-            e.update(cx, |i, _| i.colors = (t.text, t.text_disabled, t.accent_soft, t.accent));
-        }
         Some(match d {
             Dialog::Settings(page) => self.settings_dialog(page, cx),
             Dialog::Effects(tab) => self.effects_dialog(tab, cx),
@@ -795,7 +716,7 @@ impl PlayerView {
                             .text_color(t.text_dim)
                             .child("Network stream or file path (HTTP, HTTPS, HLS, RTSP, RTMP, SRT, FTP, …):"),
                     )
-                    .child(div().w_full().child(self.input_box("url")).child(div()))
+                    .child(div().w_full().child(self.input_box(Field::Url)).child(div()))
                     .into_any_element();
                 let footer = div()
                     .flex()
@@ -805,7 +726,7 @@ impl PlayerView {
                         "Add to Playlist",
                         false,
                         |this, _, w, cx| {
-                            let t = this.inputs.get("url").map(|i| i.read(cx).text()).unwrap_or_default();
+                            let t = this.input_text(Field::Url, cx);
                             if !t.trim().is_empty() {
                                 this.close_dialog(w, cx);
                                 this.enqueue(vec![playlist::source_for_arg(t.trim())], w, cx);
@@ -817,33 +738,33 @@ impl PlayerView {
                         "url-open",
                         "Play",
                         true,
-                        |this, _, w, cx| this.on_input_submit("url", w, cx),
+                        |this, _, w, cx| this.on_input_submit(Field::Url, w, cx),
                         cx,
                     ))
                     .into_any_element();
                 self.modal("Open URL", 560., body, Some(footer), cx)
             }
             Dialog::NamePlaylist(rename) => {
-                let body = div().p_4().child(self.input_box("playlist_name")).into_any_element();
+                let body = div().p_4().child(self.input_box(Field::PlaylistName)).into_any_element();
                 let footer = self
                     .text_button(
                         "playlist-name-confirm",
                         if rename { "Rename" } else { "Create" },
                         true,
-                        |this, _, w, cx| this.on_input_submit("playlist_name", w, cx),
+                        |this, _, w, cx| this.on_input_submit(Field::PlaylistName, w, cx),
                         cx,
                     )
                     .into_any_element();
                 self.modal(if rename { "Rename playlist" } else { "New playlist" }, 380., body, Some(footer), cx)
             }
             Dialog::DuplicatePlaylist => {
-                let body = div().p_4().child(self.input_box("playlist_name")).into_any_element();
+                let body = div().p_4().child(self.input_box(Field::PlaylistName)).into_any_element();
                 let footer = self
                     .text_button(
                         "playlist-duplicate-confirm",
                         "Duplicate",
                         true,
-                        |this, _, w, cx| this.on_input_submit("playlist_name", w, cx),
+                        |this, _, w, cx| this.on_input_submit(Field::PlaylistName, w, cx),
                         cx,
                     )
                     .into_any_element();
@@ -898,10 +819,10 @@ impl PlayerView {
                             .text_color(t.text_dim)
                             .child(format!("Duration: {}", format_time(dur))),
                     )
-                    .child(self.input_box("jump"))
+                    .child(self.input_box(Field::JumpTo))
                     .into_any_element();
                 let footer = self
-                    .text_button("jump-go", "Go", true, |this, _, w, cx| this.on_input_submit("jump", w, cx), cx)
+                    .text_button("jump-go", "Go", true, |this, _, w, cx| this.on_input_submit(Field::JumpTo, w, cx), cx)
                     .into_any_element();
                 self.modal("Jump to Time", 380., body, Some(footer), cx)
             }
@@ -924,12 +845,11 @@ impl PlayerView {
                         "Playback engine: FFmpeg {} (libavcodec, libavformat, libavfilter, libswscale, libswresample)",
                         ffmpeg_version()
                     )))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.text_dim)
-                            .child("User interface: GPUI · Audio output: cpal"),
-                    )
+                    .child(div().text_size(px(12.)).text_color(t.text_dim).child(if cfg!(target_os = "linux") {
+                        "User interface: GPUI · Audio output: PipeWire, or ALSA through cpal"
+                    } else {
+                        "User interface: GPUI · Audio output: cpal"
+                    }))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -1001,7 +921,7 @@ impl PlayerView {
                     .text_size(px(13.))
                     .child("Add MavPlayer to your application menu and to “Open With” for video, audio and disc files?")
                     .child(div().text_color(t.text_dim).child(
-                        "This creates a launcher in ~/.local/share/applications that points at this AppImage. You can remove it later from the Media menu or with --remove-integration.",
+                        "This creates a launcher in ~/.local/share/applications that points at this AppImage. You can remove it later in Preferences → General or with --remove-integration.",
                     ))
                     .into_any_element();
                 let footer = div()
@@ -1022,7 +942,6 @@ impl PlayerView {
                         cx,
                     ))
                     .into_any_element();
-                let _ = window;
                 self.modal("Desktop Integration", 480., body, Some(footer), cx)
             }
         })
@@ -1034,7 +953,7 @@ impl PlayerView {
     /// with its keys to remove, add or reset.
     pub(super) fn shortcuts_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let query = self.inputs.get("shortcut_search").map(|i| i.read(cx).text()).unwrap_or_default();
+        let query = self.input_text(Field::ShortcutSearch, cx);
         let q = query.trim().to_lowercase();
         let overrides = self.settings.key_bindings.clone();
         let mut list = div().flex().flex_col().px_4().pb_3();
@@ -1087,7 +1006,7 @@ impl PlayerView {
                     .bg(t.surface_alt)
                     .border_1()
                     .border_color(t.border)
-                    .children(self.inputs.get("shortcut_search").cloned().map(|e| div().flex_1().child(e))),
+                    .children(self.inputs.get(&Field::ShortcutSearch).cloned().map(|e| div().flex_1().child(e))),
             )
             .when(!overrides.is_empty(), |d| {
                 d.child(self.text_button(
@@ -1293,330 +1212,238 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn effects_dialog(&mut self, tab: usize, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let fx = self.settings.audio_fx.clone();
-        let mut c = div().flex_1().min_w_0().px_5().pb_4().flex().flex_col();
-        let set_fx = |this: &mut Self, f: &dyn Fn(&mut AudioFx), cx: &mut Context<Self>| {
-            f(&mut this.settings.audio_fx);
-            this.player.set_audio_fx(this.settings.audio_fx.clone());
-            cx.notify();
+    fn effects_dialog(&mut self, tab: EffectsTab, cx: &mut Context<Self>) -> AnyElement {
+        let page = div().flex_1().min_w_0().px_5().pb_4().flex().flex_col();
+        let page = match tab {
+            EffectsTab::Equalizer => self.equalizer_tab(page, cx),
+            EffectsTab::Audio => self.audio_effects_tab(page, cx),
+            EffectsTab::Picture => self.picture_tab(page, cx),
+            EffectsTab::Sync => self.sync_tab(page, cx),
         };
-        let _ = set_fx;
-        match tab {
-            0 => {
-                let current_preset =
-                    EQ_PRESETS.iter().position(|(_, g)| *g == fx.eq_db).map(|i| i as i32).unwrap_or(-1);
-                let mut presets: Vec<(String, i32)> =
-                    EQ_PRESETS.iter().enumerate().map(|(i, (n, _))| (n.to_string(), i as i32)).collect();
-                if current_preset < 0 {
-                    presets.insert(0, ("Custom".into(), -1));
-                }
-                let mut bands = div().flex().gap_1().h(px(220.)).mt_3();
-                for (i, f) in EQ_BANDS.iter().enumerate() {
-                    let g = fx.eq_db[i];
-                    let label = if *f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") };
-                    bands = bands.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .child(div().text_size(px(10.)).text_color(t.text_dim).child(format!("{g:+.0}")))
-                            .child(
-                                div().flex_1().w_full().flex().flex_col().items_center().child(
-                                    self.slider(
-                                        SharedString::from(format!("eq-{i}")),
-                                        (g + 12.0) / 24.0,
-                                        true,
-                                        t,
-                                        move |this, v, _, cx| {
-                                            this.settings.audio_fx.eq_db[i] = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                            this.settings.audio_fx.eq_enabled = true;
-                                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )
-                                    .h_auto()
-                                    .flex_1(),
-                                ),
-                            )
-                            .child(div().text_size(px(10.)).text_color(t.text_dim).child(label)),
-                    );
-                }
-                c = c
-                    .child(self.toggle_row(
-                        "eqon",
-                        "Enable equalizer",
-                        None,
-                        fx.eq_enabled,
-                        |this, _| {
-                            this.settings.audio_fx.eq_enabled = !this.settings.audio_fx.eq_enabled;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ))
-                    .child(self.row(
-                        "Preset",
-                        None,
-                        self.choice(
-                            "eqpreset",
-                            presets,
-                            current_preset,
-                            |this, v, _| {
-                                if v >= 0 {
-                                    this.settings.audio_fx.eq_db = EQ_PRESETS[v as usize].1;
-                                    this.settings.audio_fx.eq_enabled = true;
-                                    this.player.set_audio_fx(this.settings.audio_fx.clone());
-                                }
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(
-                        self.row(
-                            &format!("Preamp  {:+.1} dB", fx.preamp_db),
-                            None,
-                            div()
-                                .w(px(220.))
-                                .child(self.slider(
-                                    "preamp",
-                                    (fx.preamp_db + 12.0) / 24.0,
-                                    false,
-                                    t,
-                                    |this, v, _, cx| {
-                                        this.settings.audio_fx.preamp_db = ((v * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                        this.player.set_audio_fx(this.settings.audio_fx.clone());
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .into_any_element(),
-                        ),
-                    )
-                    .child(bands);
-            }
-            1 => {
-                c = c
-                    .child(self.section("Dynamics"))
-                    .child(self.toggle_row(
-                        "fxnorm",
-                        "Normalize volume",
-                        Some("Smooths out loudness differences"),
-                        fx.normalize,
-                        |this, _| {
-                            this.settings.audio_fx.normalize = !this.settings.audio_fx.normalize;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "fxnight",
-                        "Night mode",
-                        Some("Compresses loud effects so dialogue stays audible"),
-                        fx.night_mode,
-                        |this, _| {
-                            this.settings.audio_fx.night_mode = !this.settings.audio_fx.night_mode;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ))
-                    .child(self.section("Stereo"))
-                    .child(self.toggle_row(
-                        "fxwide",
-                        "Widen stereo",
-                        None,
-                        fx.stereo_widen,
-                        |this, _| {
-                            this.settings.audio_fx.stereo_widen = !this.settings.audio_fx.stereo_widen;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "fxswap",
-                        "Swap left and right",
-                        None,
-                        fx.swap_channels,
-                        |this, _| {
-                            this.settings.audio_fx.swap_channels = !this.settings.audio_fx.swap_channels;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "fxkaraoke",
-                        "Karaoke (reduce centred vocals)",
-                        None,
-                        fx.karaoke,
-                        |this, _| {
-                            this.settings.audio_fx.karaoke = !this.settings.audio_fx.karaoke;
-                            this.player.set_audio_fx(this.settings.audio_fx.clone());
-                        },
-                        cx,
-                    ));
-            }
-            2 => {
-                let a = self.video_adjust.clone();
-                let adj_slider = |this: &Self,
-                                  id: &'static str,
-                                  label: &str,
-                                  value: f32,
-                                  lo: f32,
-                                  hi: f32,
-                                  set: fn(&mut VideoAdjust, f32),
-                                  cx: &mut Context<Self>| {
-                    this.row(
-                        &format!("{label}  {value:.2}"),
-                        None,
-                        div()
-                            .w(px(260.))
-                            .child(this.slider(
-                                id,
-                                (value - lo) / (hi - lo),
-                                false,
-                                this.theme,
-                                move |this, v, _, cx| {
-                                    let mut adj = this.video_adjust.clone();
-                                    set(&mut adj, ((lo + v * (hi - lo)) * 100.0).round() / 100.0);
-                                    this.set_video_adjust(adj, cx);
-                                },
-                                cx,
-                            ))
-                            .into_any_element(),
-                    )
-                };
-                c = c
-                    .child(self.section("Colour"))
-                    .child(adj_slider(
-                        self,
-                        "brightness",
-                        "Brightness",
-                        a.brightness,
-                        -1.0,
-                        1.0,
-                        |a, v| a.brightness = v,
-                        cx,
-                    ))
-                    .child(adj_slider(self, "contrast", "Contrast", a.contrast, 0.0, 2.0, |a, v| a.contrast = v, cx))
-                    .child(adj_slider(
-                        self,
-                        "saturation",
-                        "Saturation",
-                        a.saturation,
-                        0.0,
-                        3.0,
-                        |a, v| a.saturation = v,
-                        cx,
-                    ))
-                    .child(adj_slider(self, "gamma", "Gamma", a.gamma, 0.1, 3.0, |a, v| a.gamma = v, cx))
-                    .child(adj_slider(self, "hue", "Hue (°)", a.hue, -180.0, 180.0, |a, v| a.hue = v, cx))
-                    .child(self.section("Enhancement"))
-                    .child(adj_slider(self, "sharpen", "Sharpen", a.sharpen, 0.0, 2.0, |a, v| a.sharpen = v, cx))
-                    .child(self.toggle_row(
-                        "denoise",
-                        "Reduce noise",
-                        None,
-                        a.denoise,
-                        |this, cx| {
-                            let mut adj = this.video_adjust.clone();
-                            adj.denoise = !adj.denoise;
-                            this.set_video_adjust(adj, cx)
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "gray",
-                        "Grayscale",
-                        None,
-                        a.grayscale,
-                        |this, cx| {
-                            let mut adj = this.video_adjust.clone();
-                            adj.grayscale = !adj.grayscale;
-                            this.set_video_adjust(adj, cx)
-                        },
-                        cx,
-                    ))
-                    .child(self.toggle_row(
-                        "negate",
-                        "Invert colours",
-                        None,
-                        a.negate,
-                        |this, cx| {
-                            let mut adj = this.video_adjust.clone();
-                            adj.negate = !adj.negate;
-                            this.set_video_adjust(adj, cx)
-                        },
-                        cx,
-                    ))
-                    .child(div().pt_3().child(self.text_button(
-                        "adj-reset",
-                        "Reset picture",
-                        false,
-                        |this, _, _, cx| {
-                            let keep = this.video_adjust.clone();
-                            this.set_video_adjust(
-                                VideoAdjust {
-                                    rotation: keep.rotation,
-                                    hflip: keep.hflip,
-                                    vflip: keep.vflip,
-                                    crop: keep.crop,
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        },
-                        cx,
-                    )));
-            }
-            _ => {
-                let ad = self.player.audio_delay();
-                let sd = self.sub_delay;
-                let sp = self.player.speed();
-                c = c
-                    .child(self.section("Synchronization"))
-                    .child(self.row(
-                        "Audio delay",
-                        Some("Positive = audio later"),
-                        self.stepper(
-                            "adelay",
-                            format!("{:+.0} ms", ad * 1000.0),
-                            |this, d, _| {
-                                let v = this.player.audio_delay() + d as f64 * 0.05;
-                                this.player.set_audio_delay(v);
-                            },
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Subtitle delay",
-                        Some("Positive = subtitles later"),
-                        self.stepper(
-                            "sdelay",
-                            format!("{:+.0} ms", sd * 1000.0),
-                            |this, d, _| this.sub_delay += d as f64 * 0.05,
-                            cx,
-                        ),
-                    ))
-                    .child(self.row(
-                        "Playback speed",
-                        Some("Pitch is preserved"),
-                        self.stepper(
-                            "speed",
-                            format!("{sp:.2}×"),
-                            |this, d, _| {
-                                let v = ((this.player.speed() + d as f64 * 0.05) * 100.0).round() / 100.0;
-                                this.player.set_speed(v);
-                            },
-                            cx,
-                        ),
-                    ));
-            }
+        let tabs = Tabs {
+            names: &EFFECTS_TAB_NAMES,
+            groups: &[],
+            current: EFFECTS_TABS.iter().position(|t| *t == tab).unwrap_or(0),
+            make: |i| Dialog::Effects(EFFECTS_TABS[i]),
+        };
+        self.tabbed_modal("Effects & Filters", 760., 480., tabs, page, cx)
+    }
+
+    fn equalizer_tab(&self, page: Div, cx: &mut Context<Self>) -> Div {
+        /// A slider's place (0..1) for a gain of ±12 dB, and the other way (in half dB).
+        fn gain_to_frac(db: f32) -> f32 {
+            (db + 12.0) / 24.0
         }
-        let tabs = Tabs { names: EFFECT_TABS, groups: &[], current: tab, make: Dialog::Effects };
-        self.tabbed_modal("Effects & Filters", 760., 480., tabs, c, cx)
+        fn frac_to_gain(frac: f32) -> f32 {
+            ((frac * 24.0 - 12.0) * 2.0).round() / 2.0
+        }
+        let t = self.theme;
+        let fx = &self.settings.audio_fx;
+        let preset = EQ_PRESETS.iter().position(|(_, gains)| *gains == fx.eq_db);
+        let mut presets: Vec<(String, Option<usize>)> =
+            EQ_PRESETS.iter().enumerate().map(|(i, (name, _))| (name.to_string(), Some(i))).collect();
+        if preset.is_none() {
+            presets.insert(0, ("Custom".into(), None));
+        }
+        let bands = EQ_BANDS.iter().enumerate().map(|(i, hz)| {
+            let gain = fx.eq_db[i];
+            let small = |text: String| div().text_size(px(10.)).text_color(t.text_dim).child(text);
+            let slider = self.slider(
+                SharedString::from(format!("eq-{i}")),
+                gain_to_frac(gain),
+                true,
+                t,
+                move |this, v, _, cx| {
+                    this.settings.audio_fx.eq_db[i] = frac_to_gain(v);
+                    this.settings.audio_fx.eq_enabled = true;
+                    this.player.set_audio_fx(this.settings.audio_fx.clone());
+                    cx.notify();
+                },
+                cx,
+            );
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(small(format!("{gain:+.0}")))
+                .child(div().flex_1().w_full().flex().flex_col().items_center().child(slider.h_auto().flex_1()))
+                .child(small(if *hz >= 1000.0 { format!("{}k", hz / 1000.0) } else { format!("{hz}") }))
+        });
+        let bands = div().flex().gap_1().h(px(220.)).mt_3().children(bands.collect::<Vec<_>>());
+        let preamp = self.slider(
+            "preamp",
+            gain_to_frac(fx.preamp_db),
+            false,
+            t,
+            |this, v, _, cx| {
+                this.settings.audio_fx.preamp_db = frac_to_gain(v);
+                this.player.set_audio_fx(this.settings.audio_fx.clone());
+                cx.notify();
+            },
+            cx,
+        );
+        page.child(self.fx_toggle("eqon", "Enable equalizer", None, |fx| &mut fx.eq_enabled, cx))
+            .child(self.row(
+                "Preset",
+                None,
+                self.choice(
+                    "eqpreset",
+                    presets,
+                    preset,
+                    |this, preset, _| {
+                        if let Some(i) = preset {
+                            this.settings.audio_fx.eq_db = EQ_PRESETS[i].1;
+                            this.settings.audio_fx.eq_enabled = true;
+                        }
+                    },
+                    cx,
+                ),
+            ))
+            .child(self.row(
+                &format!("Preamp  {:+.1} dB", fx.preamp_db),
+                None,
+                div().w(px(220.)).child(preamp).into_any_element(),
+            ))
+            .child(bands)
+    }
+
+    fn audio_effects_tab(&self, page: Div, cx: &mut Context<Self>) -> Div {
+        page.child(self.section("Dynamics"))
+            .child(self.fx_toggle(
+                "fxnorm",
+                "Normalize volume",
+                Some("Smooths out loudness differences"),
+                |fx| &mut fx.normalize,
+                cx,
+            ))
+            .child(self.fx_toggle(
+                "fxnight",
+                "Night mode",
+                Some("Compresses loud effects so dialogue stays audible"),
+                |fx| &mut fx.night_mode,
+                cx,
+            ))
+            .child(self.section("Stereo"))
+            .child(self.fx_toggle("fxwide", "Widen stereo", None, |fx| &mut fx.stereo_widen, cx))
+            .child(self.fx_toggle("fxswap", "Swap left and right", None, |fx| &mut fx.swap_channels, cx))
+            .child(self.fx_toggle("fxkaraoke", "Karaoke (reduce centred vocals)", None, |fx| &mut fx.karaoke, cx))
+    }
+
+    /// A switch for one audio effect.
+    fn fx_toggle(
+        &self,
+        id: &str,
+        label: &str,
+        desc: Option<&str>,
+        field: fn(&mut AudioFx) -> &mut bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = *field(&mut self.settings.audio_fx.clone());
+        self.toggle_row(id, label, desc, on, move |this, _| *field(&mut this.settings.audio_fx) = !on, cx)
+    }
+
+    fn picture_tab(&self, page: Div, cx: &mut Context<Self>) -> Div {
+        page.child(self.section("Colour"))
+            .child(self.adjust_slider("brightness", "Brightness", (-1.0, 1.0), |a| &mut a.brightness, cx))
+            .child(self.adjust_slider("contrast", "Contrast", (0.0, 2.0), |a| &mut a.contrast, cx))
+            .child(self.adjust_slider("saturation", "Saturation", (0.0, 3.0), |a| &mut a.saturation, cx))
+            .child(self.adjust_slider("gamma", "Gamma", (0.1, 3.0), |a| &mut a.gamma, cx))
+            .child(self.adjust_slider("hue", "Hue (°)", (-180.0, 180.0), |a| &mut a.hue, cx))
+            .child(self.section("Enhancement"))
+            .child(self.adjust_slider("sharpen", "Sharpen", (0.0, 2.0), |a| &mut a.sharpen, cx))
+            .child(self.adjust_toggle("denoise", "Reduce noise", |a| &mut a.denoise, cx))
+            .child(self.adjust_toggle("gray", "Grayscale", |a| &mut a.grayscale, cx))
+            .child(self.adjust_toggle("negate", "Invert colours", |a| &mut a.negate, cx))
+            .child(div().pt_3().child(self.text_button(
+                "adj-reset",
+                "Reset picture",
+                false,
+                |this, _, _, cx| {
+                    this.adjust_video(
+                        |a| {
+                            let VideoAdjust { rotation, hflip, vflip, crop, .. } = *a;
+                            *a = VideoAdjust { rotation, hflip, vflip, crop, ..Default::default() };
+                        },
+                        cx,
+                    )
+                },
+                cx,
+            )))
+    }
+
+    /// A slider for one picture adjustment between `lo` and `hi`.
+    fn adjust_slider(
+        &self,
+        id: &'static str,
+        label: &str,
+        (lo, hi): (f32, f32),
+        field: fn(&mut VideoAdjust) -> &mut f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let value = *field(&mut self.video_adjust.clone());
+        let slider = self.slider(
+            id,
+            (value - lo) / (hi - lo),
+            false,
+            self.theme,
+            move |this, v, _, cx| {
+                let value = ((lo + v * (hi - lo)) * 100.0).round() / 100.0;
+                this.adjust_video(|a| *field(a) = value, cx);
+            },
+            cx,
+        );
+        self.row(&format!("{label}  {value:.2}"), None, div().w(px(260.)).child(slider).into_any_element())
+    }
+
+    /// A switch for one picture adjustment.
+    fn adjust_toggle(
+        &self,
+        id: &str,
+        label: &str,
+        field: fn(&mut VideoAdjust) -> &mut bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = *field(&mut self.video_adjust.clone());
+        self.toggle_row(id, label, None, on, move |this, cx| this.adjust_video(|a| *field(a) = !on, cx), cx)
+    }
+
+    fn sync_tab(&self, page: Div, cx: &mut Context<Self>) -> Div {
+        page.child(self.section("Synchronization"))
+            .child(self.row(
+                "Audio delay",
+                Some("Positive = audio later"),
+                self.stepper(
+                    "adelay",
+                    format!("{:+.0} ms", self.player.audio_delay() * 1000.0),
+                    |this, d, _| this.player.set_audio_delay(this.player.audio_delay() + d as f64 * 0.05),
+                    cx,
+                ),
+            ))
+            .child(self.row(
+                "Subtitle delay",
+                Some("Positive = subtitles later"),
+                self.stepper(
+                    "sdelay",
+                    format!("{:+.0} ms", self.sub_delay * 1000.0),
+                    |this, d, _| this.sub_delay += d as f64 * 0.05,
+                    cx,
+                ),
+            ))
+            .child(self.row(
+                "Playback speed",
+                Some("Pitch is preserved"),
+                self.stepper(
+                    "speed",
+                    format!("{:.2}×", self.player.speed()),
+                    |this, d, _| {
+                        let speed = this.player.speed() + d as f64 * 0.05;
+                        this.player.set_speed((speed * 100.0).round() / 100.0);
+                    },
+                    cx,
+                ),
+            ))
     }
 
     fn media_info_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1749,16 +1576,16 @@ impl PlayerView {
 
     fn disc_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let drives = disc::optical_drives();
+        let drives = self.disc_drives.as_deref();
         let selected = self.disc_scan.as_ref().map(|(p, _)| p.clone());
         let mut c = div().p_4().flex().flex_col().gap_2();
         c = c.child(self.section("Source"));
-        if drives.is_empty() {
+        if drives.is_some_and(|drives| drives.is_empty()) {
             c = c.child(div().text_size(px(13.)).text_color(t.text_dim).child(
                 "No disc drives were found. You can open a DVD folder (VIDEO_TS), a DVD ISO image or an audio CD image (.cue) instead.",
             ));
         }
-        for d in drives {
+        for d in drives.unwrap_or_default() {
             let p = d.path.clone();
             let sel = selected.as_deref() == Some(d.path.as_str());
             c = c.child(
@@ -1957,30 +1784,24 @@ impl PlayerView {
     }
 
     fn pick_disc(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+        let options = gpui::PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: Some("Open".into()),
             filters: super::file_types::discs(),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(p))) = rx.await
-                && let Some(p) = p.into_iter().next()
-            {
-                let _ = this.update(cx, |v, cx| {
-                    if engine::cdda::is_cue(&p) {
-                        v.scan_disc(p.display().to_string(), cx);
-                        return;
-                    }
-                    match disc::dvd_root(&p) {
-                        Some(root) => v.scan_disc(root, cx),
-                        None => v.osd("That doesn't look like a DVD (no VIDEO_TS found) or an audio CD image", cx),
-                    }
-                });
+        };
+        self.pick_paths(options, window, cx, |v, paths, _, cx| {
+            let path = &paths[0];
+            if engine::cdda::is_cue(path) {
+                v.scan_disc(path.display().to_string(), cx);
+                return;
             }
-        })
-        .detach();
+            match disc::dvd_root(path) {
+                Some(root) => v.scan_disc(root, cx),
+                None => v.osd("That doesn't look like a DVD (no VIDEO_TS found) or an audio CD image", cx),
+            }
+        });
     }
 }
 

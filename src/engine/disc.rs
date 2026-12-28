@@ -1,8 +1,8 @@
 //! Disc helpers: recognising DVDs (discs, images, folders) and audio CD
 //! images, finding optical drives, listing DVD titles and keeping a drive
-//! open while its disc is in use. Titles play through FFmpeg's `dvdvideo`
-//! demuxer (libdvdnav/libdvdread, plus libdvdcss when present), menus
-//! through `nav.rs`.
+//! open while its disc is in use. DVDs play through `nav.rs` (libdvdnav, plus
+//! libdvdcss when present), or in a build without libdvdnav, title by title
+//! through FFmpeg's `dvdvideo` demuxer.
 
 use super::demux;
 use super::types::*;
@@ -18,7 +18,7 @@ pub struct DvdTitle {
     pub subtitles: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpticalDrive {
     pub path: String,
     pub label: String,

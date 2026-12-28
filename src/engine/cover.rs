@@ -2,25 +2,20 @@
 //! it as an `attached_pic` stream), or else a cover image in the same folder.
 
 use super::av::ff;
-use super::thumbnails::cache::{CACHE_LOCK, create_private_dir};
+use super::disk_cache::{self, COVERS, KeyPath, SourceId};
 use super::{EngineConfig, MediaSource, demux};
 use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::ffi::c_int;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 /// Folder images, most likely to be the front cover first.
 const FOLDER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
 const FOLDER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png"];
-
-pub(crate) const MAGIC: &[u8; 8] = b"MAVART01";
-/// The cache folder for covers, inside the thumbnail cache (and pruned with it).
-pub(crate) const DIRECTORY: &str = "cover-v1";
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// [`album_art`] through the disk cache in `directory`: a file read before
 /// (and not changed since, nor its folder's cover) isn't opened again. Files
@@ -33,7 +28,7 @@ pub fn cached_album_art(
     directory: &Path,
     stop: &AtomicBool,
 ) -> Option<RgbaImage> {
-    let Some(key) = Key::new(path, folder, max) else {
+    let Ok(key) = Key::new(path, folder, max) else {
         return album_art(path, folder, max);
     };
     match load(directory, &key) {
@@ -52,45 +47,33 @@ pub fn cached_album_art(
 /// cover image makes a new entry.
 #[derive(Serialize)]
 struct Key {
-    path: PathBuf,
-    size: u64,
-    modified: SystemTime,
-    folder: Option<(PathBuf, u64, SystemTime)>,
+    #[serde(flatten)]
+    source: SourceId,
+    folder: Option<(KeyPath, u64, SystemTime)>,
     max: u32,
 }
 
 impl Key {
-    fn new(path: &Path, folder: Option<&Path>, max: u32) -> Option<Self> {
-        let path = path.canonicalize().ok()?;
-        let meta = path.metadata().ok()?;
+    fn new(path: &Path, folder: Option<&Path>, max: u32) -> anyhow::Result<Self> {
         let folder = match folder {
             Some(f) => {
-                let meta = f.metadata().ok()?;
-                Some((f.to_path_buf(), meta.len(), meta.modified().ok()?))
+                let meta = f.metadata()?;
+                Some((KeyPath(f.to_path_buf()), meta.len(), meta.modified()?))
             }
             None => None,
         };
-        Some(Self { path, size: meta.len(), modified: meta.modified().ok()?, folder, max })
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_default()
-    }
-
-    fn file(&self, directory: &Path, bytes: &[u8]) -> PathBuf {
-        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100000001b3));
-        directory.join(DIRECTORY).join(format!("{hash:016x}.bin"))
+        Ok(Self { source: SourceId::of(path)?, folder, max })
     }
 }
 
 /// Entry layout: magic, key length (u32 LE), key JSON, then either nothing
 /// (the file has no cover) or a JPEG.
 fn load(directory: &Path, key: &Key) -> anyhow::Result<Option<RgbaImage>> {
-    let bytes = key.bytes();
-    let file = key.file(directory, &bytes);
+    let bytes = serde_json::to_vec(key)?;
+    let file = COVERS.file(directory, &bytes);
     let mut data = Vec::new();
     fs::File::open(&file)?.take(4 * 1024 * 1024).read_to_end(&mut data)?;
-    anyhow::ensure!(data.len() >= 12 && &data[..8] == MAGIC, "invalid album art entry");
+    anyhow::ensure!(data.len() >= 12 && &data[..8] == COVERS.magic, "invalid album art entry");
     let len = u32::from_le_bytes(data[8..12].try_into()?) as usize;
     anyhow::ensure!(data.get(12..12 + len) == Some(&bytes[..]), "stale album art entry");
     let jpeg = &data[12 + len..];
@@ -104,39 +87,21 @@ fn load(directory: &Path, key: &Key) -> anyhow::Result<Option<RgbaImage>> {
         reader.limits(limits);
         Some(reader.decode()?.into_rgba8())
     };
-    // Recently shown covers are the last to be pruned.
-    if let Ok(handle) = OpenOptions::new().write(true).open(&file) {
-        let _ = handle.set_modified(SystemTime::now());
-    }
+    disk_cache::touch(&file);
     Ok(image)
 }
 
 fn save(directory: &Path, key: &Key, image: Option<&RgbaImage>, stop: &AtomicBool) -> anyhow::Result<()> {
-    let bytes = key.bytes();
+    let bytes = serde_json::to_vec(key)?;
     let mut entry = Vec::with_capacity(16 * 1024);
-    entry.extend_from_slice(MAGIC);
+    entry.extend_from_slice(COVERS.magic);
     entry.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
     entry.extend_from_slice(&bytes);
     if let Some(image) = image {
         let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut entry, 90).encode_image(&rgb)?;
     }
-    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    anyhow::ensure!(!stop.load(Ordering::Relaxed), "cancelled");
-    let parent = directory.join(DIRECTORY);
-    create_private_dir(&parent)?;
-    let temp = parent.join(format!(".tmp-{}-{}", std::process::id(), TEMP_ID.fetch_add(1, Ordering::Relaxed)));
-    let result = (|| -> anyhow::Result<()> {
-        let mut w = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        w.write_all(&entry)?;
-        drop(w);
-        fs::rename(&temp, key.file(directory, &bytes))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    disk_cache::publish(&COVERS.file(directory, &bytes), stop, |w| Ok(w.write_all(&entry)?))
 }
 
 /// The cover of `path`, scaled to fit in `max` × `max`. Call on a worker
@@ -230,13 +195,13 @@ mod tests {
             // A changed file is a different entry.
             fs::write(&track, b"different, longer contents")?;
             assert!(load(&cache, &Key::new(&track, Some(&cover), 96).unwrap()).is_err());
-            let policy = super::super::thumbnails::cache::Policy { directory: cache.clone(), days: 0, mb: 0 };
-            assert_eq!(super::super::thumbnails::cache::maintain(&policy, false)?.count, 2);
+            let policy = disk_cache::Policy { directory: cache.clone(), days: 0, mb: 0 };
+            assert_eq!(disk_cache::maintain(&policy, false)?.count, 2);
             // A cancelled read writes nothing.
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
             cached_album_art(&track, Some(&cover), 96, &cache, &stop);
-            assert_eq!(super::super::thumbnails::cache::maintain(&policy, false)?.count, 2);
-            assert_eq!(super::super::thumbnails::cache::maintain(&policy, true)?.count, 0);
+            assert_eq!(disk_cache::maintain(&policy, false)?.count, 2);
+            assert_eq!(disk_cache::maintain(&policy, true)?.count, 0);
             Ok(())
         })();
         let _ = fs::remove_dir_all(&root);

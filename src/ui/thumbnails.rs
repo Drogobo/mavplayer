@@ -1,11 +1,13 @@
 //! Shared timeline previews, backed by a cancellable local-file worker.
 
+use super::worker::{Poll, Worker};
+use crate::engine::disk_cache::{Policy, Stats, maintain};
 use crate::engine::thumbnails::{
     GenerationProgress, Thumbnail, ThumbnailSpec,
-    cache::{GenerationControl, Policy, Stats, load_cached, load_or_generate, maintain},
+    cache::{GenerationControl, load_cached, load_or_generate},
 };
 use crate::engine::{MediaSource, PlaybackState, Player, Status, TrackId};
-use crate::settings::{Settings, TimelineVisualization};
+use crate::settings::{Settings, TimelineVisualization, cache_dir};
 use gpui::{
     AnyElement, Bounds, ContentMask, Corners, Hsla, ImageId, RenderImage, canvas, div, point, prelude::*, px, relative,
     size,
@@ -14,7 +16,6 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,6 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 struct Request {
     path: PathBuf,
     stream: usize,
-    directory: PathBuf,
     count: u32,
 }
 
@@ -60,27 +60,15 @@ impl Request {
         {
             return None;
         }
-        Some(Self {
-            path: path.clone(),
-            stream,
-            directory: settings.cache_dir(),
-            count: crate::engine::thumbnails::sample_count(media.duration),
-        })
+        Some(Self { path: path.clone(), stream, count: crate::engine::thumbnails::sample_count(media.duration) })
     }
 }
 
-struct Worker {
+struct Job {
     request: Request,
-    cancel: Arc<AtomicBool>,
     generating: Arc<AtomicBool>,
     progress: Arc<GenerationProgress>,
-    result: Receiver<anyhow::Result<WorkerImages>>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+    worker: Worker<anyhow::Result<WorkerImages>>,
 }
 
 struct WorkerImages {
@@ -107,7 +95,7 @@ impl Preview {
         }
     }
 
-    /// A copy of the picture (BGRA, as extracted) for analysis.
+    /// A copy of the picture (BGRA, like `from_bgra` took it) for analysis.
     fn sample(&self) -> Option<Thumbnail> {
         let bytes = self.image.as_bytes(0)?.to_vec();
         Some(Thumbnail { time: self.time, image: image::RgbaImage::from_raw(self.width, self.height, bytes)? })
@@ -137,6 +125,15 @@ impl Preview {
     }
 }
 
+fn cache_policy(settings: &Settings) -> Policy {
+    Policy { directory: cache_dir().to_path_buf(), days: settings.cache_days, mb: settings.cache_mb }
+}
+
+/// The preview closest to `time`.
+pub(super) fn nearest(previews: &[Preview], time: f64) -> Option<&Preview> {
+    crate::engine::thumbnails::nearest(previews, |p| p.time, time).map(|i| &previews[i])
+}
+
 type FilmstripSelection = Rc<RefCell<Option<(usize, f64, Vec<usize>)>>>;
 
 #[derive(Default)]
@@ -157,19 +154,19 @@ impl BarcodeDisplay {
 pub(super) struct TimelineThumbnails {
     pub(super) waveform: super::waveform::Waveform,
     request: Option<Request>,
-    worker: Option<Worker>,
+    job: Option<Job>,
     attempted: bool,
     previews: Arc<Vec<Preview>>,
     filmstrip_selection: FilmstripSelection,
     barcodes: Vec<(TimelineVisualization, Arc<image::RgbaImage>)>,
     barcode_display: Rc<RefCell<BarcodeDisplay>>,
-    barcode_worker: Option<(TimelineVisualization, Arc<AtomicBool>, Receiver<image::RgbaImage>)>,
+    barcode_worker: Option<(TimelineVisualization, Worker<image::RgbaImage>)>,
     barcode_fingerprint: Arc<OnceLock<u64>>,
     barcode_failed: Vec<TimelineVisualization>,
     barcode_requested: Option<TimelineVisualization>,
     displayed: [Cell<Option<TimelineVisualization>>; 2],
     policy: Option<Policy>,
-    maintenance: Option<Receiver<anyhow::Result<Stats>>>,
+    maintenance: Option<Worker<anyhow::Result<Stats>>>,
     maintenance_pending: bool,
     clear_pending: Option<Policy>,
     maintenance_error: bool,
@@ -189,8 +186,8 @@ fn display_during_transition(
 
 impl TimelineThumbnails {
     pub(super) fn reset(&mut self) -> Vec<ImageId> {
-        if let Some(worker) = &self.worker {
-            worker.cancel.store(true, Ordering::Relaxed);
+        if let Some(job) = &self.job {
+            job.worker.stop();
         }
         // Keep the worker until it acknowledges cancellation, so the playlist
         // queue cannot start a second extractor for the same file and stream.
@@ -206,9 +203,7 @@ impl TimelineThumbnails {
         let mut retired: Vec<_> = self.previews.iter().map(|p| p.image.id).collect();
         self.previews = Arc::default();
         self.filmstrip_selection = Rc::default();
-        if let Some((_, stop, _)) = self.barcode_worker.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
+        self.barcode_worker = None;
         self.barcode_fingerprint = Arc::default();
         self.barcodes.clear();
         self.barcode_failed.clear();
@@ -219,11 +214,11 @@ impl TimelineThumbnails {
     }
 
     pub(super) fn progress(&self) -> Option<Arc<GenerationProgress>> {
-        self.worker.as_ref().filter(|_| self.generating()).map(|w| w.progress.clone())
+        self.job.as_ref().filter(|_| self.generating()).map(|job| job.progress.clone())
     }
 
     pub(super) fn generating(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| w.generating.load(Ordering::Relaxed) && !w.cancel.load(Ordering::Relaxed))
+        self.job.as_ref().is_some_and(|job| job.generating.load(Ordering::Relaxed) && !job.worker.stopped())
     }
 
     pub(super) fn can_regenerate(&self, st: &PlaybackState, settings: &Settings) -> bool {
@@ -231,9 +226,7 @@ impl TimelineThumbnails {
     }
 
     pub(super) fn busy_for(&self, path: &std::path::Path, stream: Option<usize>) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|w| w.request.path.as_path() == path && stream.is_none_or(|s| s == w.request.stream))
+        self.job.as_ref().is_some_and(|job| job.request.path == path && stream.is_none_or(|s| s == job.request.stream))
     }
 
     /// Called from the existing UI tick and engine events. Never blocks on extraction.
@@ -266,13 +259,13 @@ impl TimelineThumbnails {
         } else {
             Vec::new()
         };
-        if let Some(worker) = &self.worker {
-            let result = match worker.result.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return (changed || self.generating(), retired),
-                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("thumbnail worker disconnected")),
+        if let Some(job) = &self.job {
+            let result = match job.worker.poll() {
+                Poll::Result(result) => result,
+                Poll::Working => return (changed || self.generating(), retired),
+                Poll::Ended => Err(anyhow::anyhow!("thumbnail worker disconnected")),
             };
-            if !worker.cancel.load(Ordering::Relaxed) {
+            if !job.worker.stopped() {
                 match result {
                     Ok(images) => {
                         retired.extend(self.take_images());
@@ -285,7 +278,7 @@ impl TimelineThumbnails {
                     Err(err) => log::debug!("timeline thumbnails: {err}"),
                 }
             }
-            self.worker = None;
+            self.job = None;
             changed = true;
         }
         if let Some(request) = &self.request
@@ -294,52 +287,38 @@ impl TimelineThumbnails {
         {
             self.attempted = true;
             let request = request.clone();
-            let worker_request = request.clone();
             let config = settings.engine_config();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stop = cancel.clone();
-            let generating = Arc::new(AtomicBool::new(false));
-            let generation_flag = generating.clone();
-            let progress = Arc::new(GenerationProgress::new(request.count));
-            let generation_progress = progress.clone();
-            let (tx, result) = std::sync::mpsc::channel();
             let auto_generate = settings.filmstrip_auto_video;
-            match std::thread::Builder::new().name("timeline-thumbnails".into()).spawn(move || {
+            let generating = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(GenerationProgress::new(request.count));
+            let work = (request.clone(), generating.clone(), progress.clone());
+            let worker = Worker::spawn("timeline-thumbnails", move |out| {
                 super::background_priority::lower();
-                let spec = ThumbnailSpec { stream: request.stream, count: request.count, width: 240, height: 135 };
+                let (Request { path, stream, count }, generating, progress) = work;
+                let spec = ThumbnailSpec::preview(stream, count);
+                let cached = || load_cached(&path, spec, cache_dir(), None);
                 let thumbnails = if auto_generate {
-                    load_or_generate(
-                        &request.path,
-                        &config,
-                        spec,
-                        &request.directory,
-                        false,
-                        GenerationControl { stop: &stop, generating: &generation_flag, progress: &generation_progress },
-                    )
+                    let control = GenerationControl { stop: out.stop(), generating: &generating, progress: &progress };
+                    load_or_generate(&path, &config, spec, cache_dir(), false, control)
                 } else {
-                    load_cached(&request.path, spec, &request.directory, None)
-                }
-                .map(|mut thumbnails| {
+                    cached()
+                };
+                out.send(thumbnails.map(|mut thumbnails| {
                     // Use the persisted JPEG samples after a successful extraction,
                     // so barcode keys are identical on the first and later opens.
-                    if generation_flag.load(Ordering::Relaxed)
-                        && !stop.load(Ordering::Relaxed)
-                        && let Ok(cached) = load_cached(&request.path, spec, &request.directory, None)
+                    let generated = generating.load(Ordering::Relaxed);
+                    if generated
+                        && !out.stopped()
+                        && let Ok(cached) = cached()
                     {
                         thumbnails = cached;
                     }
-                    // Extracted and cached images are RGBA; GPUI's RenderImage expects BGRA.
-                    for thumbnail in &mut thumbnails {
-                        let pixels: &mut [u8] = thumbnail.image.as_mut();
-                        for pixel in pixels.as_chunks_mut::<4>().0 {
-                            pixel.swap(0, 2);
-                        }
-                    }
-                    WorkerImages { thumbnails, generated: generation_flag.load(Ordering::Relaxed) }
-                });
-                let _ = tx.send(thumbnails);
-            }) {
-                Ok(_) => self.worker = Some(Worker { request: worker_request, cancel, generating, progress, result }),
+                    let thumbnails = thumbnails.into_iter().map(Thumbnail::into_bgra).collect();
+                    WorkerImages { thumbnails, generated }
+                }));
+            });
+            match worker {
+                Ok(worker) => self.job = Some(Job { request, generating, progress, worker }),
                 Err(err) => {
                     log::debug!("could not start thumbnail worker: {err}");
                     changed = true;
@@ -358,16 +337,16 @@ impl TimelineThumbnails {
             self.barcode_requested = Some(mode);
             self.barcode_failed.retain(|m| *m != mode);
         }
-        if let Some((mode, _, receiver)) = &self.barcode_worker {
-            match receiver.try_recv() {
-                Ok(image) => {
+        if let Some((mode, worker)) = &self.barcode_worker {
+            match worker.poll() {
+                Poll::Result(image) => {
                     self.barcodes.push((*mode, Arc::new(image)));
                     self.barcode_worker = None;
                     self.maintenance_pending = true;
                     changed = true;
                 }
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => {
+                Poll::Working => return false,
+                Poll::Ended => {
                     self.barcode_failed.push(*mode);
                     self.barcode_worker = None;
                     changed = true;
@@ -389,35 +368,26 @@ impl TimelineThumbnails {
         {
             let previews = self.previews.clone();
             let fingerprint = self.barcode_fingerprint.clone();
-            let directory = settings.cache_dir();
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new()
-                .name("timeline-barcode".into())
-                .spawn(move || {
-                    super::background_priority::lower();
-                    use crate::engine::thumbnails::barcode_cache;
-                    let samples: Vec<Thumbnail> = previews.iter().filter_map(Preview::sample).collect();
-                    drop(previews);
-                    let id = *fingerprint.get_or_init(|| barcode_cache::fingerprint(&samples));
-                    let Some(key) = super::barcode::cache_key(mode, id, duration) else {
-                        return;
-                    };
-                    let image = barcode_cache::load(&directory, &key).unwrap_or_else(|_| {
-                        let image = super::barcode::build(mode, &samples, duration);
-                        if !worker_stop.load(Ordering::Relaxed)
-                            && let Err(err) = barcode_cache::save(&directory, &key, &image, &worker_stop)
-                        {
-                            log::debug!("barcode cache: {err}");
-                        }
-                        image
-                    });
-                    let _ = tx.send(image);
-                })
-                .is_ok()
-            {
-                self.barcode_worker = Some((mode, stop, rx));
+            let worker = Worker::spawn("timeline-barcode", move |out| {
+                use crate::engine::thumbnails::barcode_cache;
+                super::background_priority::lower();
+                let samples: Vec<Thumbnail> = previews.iter().filter_map(Preview::sample).collect();
+                drop(previews);
+                let id = *fingerprint.get_or_init(|| barcode_cache::fingerprint(&samples));
+                let Some(key) = super::barcode::cache_key(mode, id, duration) else {
+                    return;
+                };
+                let image = barcode_cache::load(cache_dir(), &key).unwrap_or_else(|_| {
+                    let image = super::barcode::build(mode, &samples, duration);
+                    if let Err(err) = barcode_cache::save(cache_dir(), &key, &image, out.stop()) {
+                        log::debug!("barcode cache: {err}");
+                    }
+                    image
+                });
+                out.send(image);
+            });
+            if let Ok(worker) = worker {
+                self.barcode_worker = Some((mode, worker));
             } else {
                 self.barcode_failed.push(mode);
                 changed = true;
@@ -427,7 +397,7 @@ impl TimelineThumbnails {
     }
 
     fn update_cache(&mut self, settings: &Settings) -> bool {
-        let policy = Policy { directory: settings.cache_dir(), days: settings.cache_days, mb: settings.cache_mb };
+        let policy = cache_policy(settings);
         let mut changed = false;
         if self.policy.as_ref() != Some(&policy) {
             self.policy = Some(policy.clone());
@@ -436,9 +406,9 @@ impl TimelineThumbnails {
             self.maintenance_pending = true;
             changed = true;
         }
-        if let Some(receiver) = &self.maintenance {
-            match receiver.try_recv() {
-                Ok(result) => {
+        if let Some(worker) = &self.maintenance {
+            match worker.poll() {
+                Poll::Result(result) => {
                     self.maintenance = None;
                     match result {
                         Ok(stats) if !self.maintenance_pending => {
@@ -453,8 +423,8 @@ impl TimelineThumbnails {
                     }
                     changed = true;
                 }
-                Err(TryRecvError::Empty) => return changed,
-                Err(TryRecvError::Disconnected) => {
+                Poll::Working => return changed,
+                Poll::Ended => {
                     self.maintenance = None;
                     self.maintenance_error = true;
                     changed = true;
@@ -476,11 +446,11 @@ impl TimelineThumbnails {
             if job_policy != policy {
                 self.maintenance_pending = true;
             }
-            let (tx, rx) = std::sync::mpsc::channel();
-            match std::thread::Builder::new().name("thumbnail-cache".into()).spawn(move || {
-                let _ = tx.send(maintain(&job_policy, clear_requested));
-            }) {
-                Ok(_) => self.maintenance = Some(rx),
+            let worker = Worker::spawn("thumbnail-cache", move |out| {
+                out.send(maintain(&job_policy, clear_requested));
+            });
+            match worker {
+                Ok(worker) => self.maintenance = Some(worker),
                 Err(err) => {
                     self.maintenance_error = true;
                     log::debug!("could not start cache maintenance: {err}");
@@ -500,15 +470,14 @@ impl TimelineThumbnails {
 
     pub(super) fn clear_cache(&mut self, settings: &Settings) {
         self.waveform.clear_pending();
-        if let Some((_, stop, _)) = &self.barcode_worker {
-            stop.store(true, Ordering::Relaxed);
+        if let Some((_, worker)) = &self.barcode_worker {
+            worker.stop();
         }
-        self.clear_pending =
-            Some(Policy { directory: settings.cache_dir(), days: settings.cache_days, mb: settings.cache_mb });
+        self.clear_pending = Some(cache_policy(settings));
         // Keep already loaded images; prevent an in-flight extraction from
         // writing the entry back after the user clears the cache.
-        if let Some(worker) = &self.worker {
-            worker.cancel.store(true, Ordering::Relaxed);
+        if let Some(job) = &self.job {
+            job.worker.stop();
         }
         self.maintenance_error = false;
         self.maintenance_pending = true;
@@ -564,10 +533,7 @@ impl TimelineThumbnails {
                 } else {
                     self.request.as_ref() != Some(request)
                         || !self.attempted
-                        || self
-                            .worker
-                            .as_ref()
-                            .is_some_and(|w| &w.request == request && !w.cancel.load(Ordering::Relaxed))
+                        || self.job.as_ref().is_some_and(|job| &job.request == request && !job.worker.stopped())
                 }
             });
         let audio_pending = mode.uses_audio() && !audio && self.waveform.pending(st, settings, fullscreen);
@@ -677,11 +643,7 @@ impl TimelineThumbnails {
                         let indices = (0..count)
                             .filter_map(|i| {
                                 let time = (i as f64 + 0.5) / count as f64 * duration;
-                                previews
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|(_, a), (_, b)| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
-                                    .map(|(index, _)| index)
+                                crate::engine::thumbnails::nearest(&previews, |p| p.time, time)
                             })
                             .collect();
                         *selection = Some((count, duration, indices));
@@ -716,18 +678,13 @@ impl TimelineThumbnails {
         .into_any_element()
     }
 
-    pub(super) fn for_playlist(
-        &self,
-        path: &std::path::Path,
-        stream: usize,
-        count: u32,
-        time: f64,
-    ) -> Option<&Preview> {
+    /// The preview nearest to `time`, if the file playing is the one `key` is for.
+    pub(super) fn for_playlist(&self, key: &super::playlist_thumbnails::Key, time: f64) -> Option<&Preview> {
         let request = self.request.as_ref()?;
-        if request.path.as_path() != path || request.stream != stream || request.count != count {
+        if request.path != key.path || request.stream != key.stream || request.count != key.count {
             return None;
         }
-        self.previews.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        nearest(&self.previews, time)
     }
 
     pub(super) fn for_chapter(
@@ -768,7 +725,7 @@ impl TimelineThumbnails {
         if !settings.timeline_thumbnails || self.request != Request::from_state(st, settings) {
             return None;
         }
-        self.previews.iter().min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        nearest(&self.previews, time)
     }
 }
 
@@ -849,10 +806,8 @@ mod tests {
         let mode = TimelineVisualization::BarcodeAverage;
         let mut settings = Settings::default();
         settings.set_timeline_visualization(false, mode);
-        let (tx, rx) = std::sync::mpsc::channel();
-        drop(tx);
         let mut timeline = TimelineThumbnails {
-            barcode_worker: Some((mode, Arc::new(AtomicBool::new(false)), rx)),
+            barcode_worker: Some((mode, Worker::pair().0)),
             barcode_requested: Some(mode),
             ..Default::default()
         };
@@ -869,22 +824,20 @@ mod tests {
 
     #[test]
     fn cancelling_timeline_worker_keeps_its_media_reserved() {
-        let request = Request { path: "movie.mp4".into(), stream: 0, directory: "cache".into(), count: 20 };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (_tx, result) = std::sync::mpsc::channel();
+        let request = Request { path: "movie.mp4".into(), stream: 0, count: 20 };
+        let (worker, outlet) = Worker::pair();
         let mut timeline = TimelineThumbnails {
             request: Some(request.clone()),
-            worker: Some(Worker {
+            job: Some(Job {
                 request: request.clone(),
-                cancel: cancel.clone(),
                 generating: Arc::new(AtomicBool::new(true)),
                 progress: Arc::new(GenerationProgress::new(20)),
-                result,
+                worker,
             }),
             ..Default::default()
         };
         assert!(timeline.reset().is_empty());
-        assert!(cancel.load(Ordering::Relaxed));
+        assert!(outlet.stopped());
         assert!(timeline.busy_for(&request.path, Some(0)));
         assert!(!timeline.busy_for(&request.path, Some(1)));
         assert!(!timeline.generating());

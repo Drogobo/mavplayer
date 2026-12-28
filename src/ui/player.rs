@@ -2,23 +2,28 @@
 //! Rendering lives in `render.rs`, dialogs in `dialogs.rs`, menus in `menus.rs`.
 
 use super::actions::*;
-use super::dialogs::Dialog;
+use super::dialogs::{Dialog, EffectsTab};
+use super::fields::Field;
 use super::menu::OpenMenu;
+use super::playlist_thumbnails::{Make, Request};
 use super::preferences::Page;
-use super::text_input::{InputEvent, TextInput};
+use super::text_input::TextInput;
 use super::theme::Theme;
 use super::tray::{TrayEvent, TrayState};
 use crate::engine::disc::{self, DvdTitle};
+use crate::engine::probe::ProbeResult;
+use crate::engine::thumbnails::{self, ThumbnailSpec, sample_count};
+use crate::engine::waveform;
 use crate::engine::{
     self, Deinterlace, DvdCommand, DvdDomain, DvdMenu, HwDecode, LoadOptions, MediaSource, Player, PlayerEvent,
     Rotation, Status, SubEvent, TrackId, TrackKind, VideoAdjust,
 };
 use crate::icons;
 use crate::playlist::{
-    self, PlayModes, Playlist,
+    self, PlayModes, Playlist, PlaylistItem,
     session::{Library as PlaylistLibrary, Snapshot as PlaylistSnapshot},
 };
-use crate::settings::{RepeatMode, ResumeStore, Settings};
+use crate::settings::{RepeatMode, ResumeStore, Settings, cache_dir};
 use futures::StreamExt;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ImageId, PathPromptOptions, Pixels, Point,
@@ -73,18 +78,11 @@ impl Aspect {
 
 /// The progress bar being dragged.
 pub struct Scrub {
-    /// Where the bar is held (0..1). While the pointer moves the bar is
-    /// drawn here, so it follows the pointer exactly; once playback has
-    /// landed here it follows playback again.
-    pub frac: f32,
-    /// The last position actually sought to, and whether that was exact.
-    sought: Option<(f32, bool)>,
-    last_seek: Instant,
-    /// A delayed seek is scheduled (seeks are throttled while dragging).
-    seek_scheduled: bool,
-    last_move: Instant,
-    /// An exact seek is scheduled for when the pointer comes to rest.
-    settle_scheduled: bool,
+    /// Where the bar is held (0..1), and since when.
+    frac: f32,
+    moved: Instant,
+    /// The pointer has rested there for [`SCRUB_SETTLE`].
+    settled: bool,
     /// Playback was paused for the drag and resumes on release.
     resume: bool,
 }
@@ -141,9 +139,8 @@ impl Wheel {
 }
 
 const LIBRARY_LOCKED: &str = "Playlists can't be changed: playlists.json is from a newer MavPlayer or damaged";
-/// Minimum time between seeks while the progress bar is dragged.
-const SCRUB_INTERVAL: Duration = Duration::from_millis(60);
-/// How long the pointer must rest on the bar before an exact seek there.
+/// How long the pointer must rest on the progress bar while dragging it before
+/// playback is heard, and the bar follows playback again.
 const SCRUB_SETTLE: Duration = Duration::from_millis(150);
 
 /// An active slider drag.
@@ -182,9 +179,7 @@ pub struct PlayerView {
     /// ID is kept: holding the image would keep its pixels (8 MB for a 1080p
     /// frame) alive after GPUI has uploaded and let go of them.
     retired: VecDeque<(ImageId, u8)>,
-    pub sub_images: HashMap<u64, (Arc<RenderImage>, u32)>,
-    /// Experimental Cosmic Text subtitle textures, width, height and age.
-    pub outlined_sub_images: HashMap<u64, (Arc<RenderImage>, u32, u32, u32)>,
+    pub(super) sub_images: super::subtitles::SubtitleImages,
     pub subs: Vec<SubEvent>,
     pub video_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) control_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -237,10 +232,13 @@ pub struct PlayerView {
     pub(super) thumbnails: super::thumbnails::TimelineThumbnails,
     pub(super) playlist_previews: super::playlist_thumbnails::PlaylistPreviews,
     pub(super) cache_badges: super::cache_badges::CacheBadges,
+    /// Has `on_woken` run.
+    pub(super) waker: super::worker::Waker,
     pub(super) album_art: super::album_art::AlbumArt,
+    /// Files left the playlist, or another one plays: previews being made for
+    /// files that are neither are dropped at the next tick.
+    prune_generation: bool,
     pub scrub: Option<Scrub>,
-    /// The playlist beside the video in a window (saved in settings).
-    pub show_playlist: bool,
     pub(super) playlist_autohide_open: bool,
     /// The playlist in fullscreen, when "hide in fullscreen" gives fullscreen
     /// its own state (it starts hidden every time).
@@ -272,11 +270,17 @@ pub struct PlayerView {
     /// The bottom bar control being dragged in Preferences, while it is.
     pub bar_drag: gpui::WeakEntity<super::preferences::BarDrag>,
     pub dvd_titles: Option<(String, Vec<DvdTitle>)>,
+    /// The drives the Open Disc dialog lists (`None` until they are known).
+    pub(super) disc_drives: Option<Vec<disc::OpticalDrive>>,
+    /// Keeps that list current while the dialog is open.
+    pub(super) disc_watch: Option<gpui::Task<()>>,
     /// What the Open Disc dialog found in the selected drive or image
     /// (`None` while it is being read).
     pub disc_scan: Option<(String, Option<disc::DiscContent>)>,
-    pub reading_disc: bool,
-    pub fitted_for: Option<u64>,
+    /// The disc read under way that something waits to play from: a number
+    /// from `disc_reads`. Opening anything else, or Stop, drops it.
+    pub reading_disc: Option<u64>,
+    disc_reads: u64,
     /// The window has had its one automatic fit (the first video it showed).
     pub auto_fitted: bool,
     /// The size MavPlayer last gave the window (when it opened, or a fit).
@@ -289,7 +293,7 @@ pub struct PlayerView {
     pub load_counter: u64,
     pub last_status: Status,
     pub was_fullscreen: bool,
-    pub inputs: HashMap<&'static str, Entity<TextInput>>,
+    pub inputs: HashMap<Field, Entity<TextInput>>,
     pub audio_devices: Vec<String>,
     pub dropping: bool,
     /// Insertion point (0..=len) shown while something is dragged over the playlist.
@@ -297,7 +301,7 @@ pub struct PlayerView {
     pub pl_scroll: gpui::UniformListScrollHandle,
     /// The volume percentage is being edited as text.
     pub editing_volume: bool,
-    volume_blur: Option<Subscription>,
+    pub(super) volume_blur: Option<Subscription>,
     /// Frames received from the engine and renders since `ui_stats.2`, for
     /// the once-a-second `-v` report.
     pub ui_stats: (u32, u32, Instant),
@@ -325,17 +329,99 @@ pub struct PlayerView {
     /// plays (see `tick`).
     screen_awake: crate::inhibit::SleepInhibitor,
     pub(super) wheel: Wheel,
+    /// Media being looked for, to open or to add.
+    pub(super) finds: super::finds::Finds,
+    /// Tells the threads probing the playlist's files to stop.
+    stop_probing: Arc<AtomicBool>,
     /// Subtitle files dropped together with the media about to be opened.
-    next_subs: Vec<PathBuf>,
+    pub(super) next_subs: Vec<PathBuf>,
     /// Where the item being loaded continues from, to say so once it plays.
     resumed_at: Option<f64>,
     /// When the resume positions were last saved while playing.
     resume_save_at: Instant,
+    /// The first window, whose size and place the next one takes on.
+    primary: bool,
     /// When the window last lost the focus (see `in_front`).
     deactivated_at: Option<Instant>,
     /// When to look at the playlist library once more after gaining focus.
     refresh_playlists_at: Option<Instant>,
-    _subs: Vec<Subscription>,
+    pub(super) _subs: Vec<Subscription>,
+}
+
+/// Where in the media an item starts playing.
+#[derive(Clone, Copy)]
+enum StartAt {
+    /// Where it was left, if "Resume playback" is on.
+    Resume,
+    /// As saved with the playlist (`None`: from the beginning).
+    Saved(Option<f64>),
+}
+
+impl StartAt {
+    fn position(self, source: &MediaSource, settings: &Settings, resume: &ResumeStore) -> Option<f64> {
+        match self {
+            StartAt::Resume if settings.resume_playback => resume.get(&source.key()),
+            StartAt::Resume => None,
+            StartAt::Saved(position) => position,
+        }
+    }
+}
+
+/// The item a playlist is opened at, ready to play, and where in it: where it
+/// was left, or with "Resume where you left off" off its first item (shuffled:
+/// any), from the beginning.
+fn playlist_start(saved: &PlaylistSnapshot, settings: &Settings) -> (Option<usize>, StartAt) {
+    if settings.resume_playback {
+        return (saved.current, StartAt::Saved(saved.position));
+    }
+    let shuffled = saved.modes.shuffle.unwrap_or(settings.shuffle);
+    let first = || if shuffled { Playlist::any_index(saved.sources.len()) } else { 0 };
+    (saved.current.map(|_| first()), StartAt::Saved(None))
+}
+
+/// What is made without asking for files added to the playlist.
+#[derive(Clone, Copy)]
+struct AutoGenerate {
+    music_waveforms: bool,
+    video_waveforms: bool,
+    pictures: Option<Make>,
+}
+
+/// Which of that is in the cache.
+struct Cached {
+    waveform: bool,
+    pictures: bool,
+}
+
+impl AutoGenerate {
+    fn new(s: &Settings) -> Self {
+        let pictures = if s.timeline_thumbnails && s.filmstrip_auto_video {
+            Some(Make::Filmstrip)
+        } else {
+            // Only the inline playlist modes show this picture.
+            (s.playlist_thumbnail_auto_video && s.playlist_thumbnails.inline()).then_some(Make::Representative)
+        };
+        Self { music_waveforms: s.waveform_auto_audio, video_waveforms: s.waveform_auto_video, pictures }
+    }
+
+    fn waveform(&self, has_video: bool) -> bool {
+        if has_video { self.video_waveforms } else { self.music_waveforms }
+    }
+
+    /// Looks a file up in the cache. For the probe's threads: most files of a
+    /// playlist are cached, and each one queued takes the generator a tick.
+    fn cached(&self, source: &MediaSource, probe: &ProbeResult) -> Cached {
+        let MediaSource::File(path) = source else { return Cached { waveform: false, pictures: false } };
+        let has_video = probe.video_stream.is_some();
+        let waveform = self.waveform(has_video)
+            && probe.audio_stream.is_some_and(|stream| waveform::load_cached(path, stream, cache_dir()).is_ok());
+        let pictures = probe.video_stream.zip(self.pictures).is_some_and(|(stream, make)| {
+            let filmstrip = ThumbnailSpec::preview(stream, sample_count(probe.duration));
+            thumbnails::cache::cached(path, filmstrip, cache_dir())
+                || (make == Make::Representative && thumbnails::cache::cached(path, filmstrip.single(), cache_dir()))
+        });
+        Cached { waveform, pictures }
+    }
 }
 
 impl Focusable for PlayerView {
@@ -357,12 +443,12 @@ pub struct Boot {
     /// The desktop icon theme has been resolved (first window only).
     icons_rx: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
     /// This process is the one later launches hand media to.
-    primary: bool,
+    pub(super) primary: bool,
     resume: ResumeStore,
     sources: Vec<MediaSource>,
     playlist_library: PlaylistLibrary,
     start_index: Option<usize>,
-    restored_position: Option<Option<f64>>,
+    start_at: StartAt,
     /// The selected startup item is already loading.
     started: bool,
 }
@@ -396,17 +482,17 @@ impl Boot {
         player.set_audio_fx(settings.audio_fx.clone());
         let resume = ResumeStore::load();
         let mut playlist_library = PlaylistLibrary::load(primary);
-        let (start_index, restored_position) = if sources.is_empty() && !primary {
+        let (start_index, start_at) = if sources.is_empty() && !primary {
             playlist_library.start_blank();
-            (None, None)
+            (None, StartAt::Resume)
         } else if sources.is_empty() {
             let snapshot = playlist_library.snapshot();
             sources = snapshot.sources.clone();
-            (snapshot.current, Some(snapshot.position))
+            playlist_start(snapshot, &settings)
         } else {
             playlist_library.start_launch_playlist();
             playlist_library.offer_modes(modes);
-            (Some(0), None)
+            (Some(0), StartAt::Resume)
         };
         // A whole DVD (title 0) needs its titles probed first; that runs in the view.
         let dvd_menus = engine::dvd_menus_available();
@@ -414,8 +500,7 @@ impl Boot {
             Some(MediaSource::Dvd { title: 0, .. }) if !dvd_menus => false,
             Some(MediaSource::Cd { track: 0, .. }) | None => false,
             Some(src) => {
-                let start_at = restored_position
-                    .unwrap_or_else(|| if settings.resume_playback { resume.get(&src.key()) } else { None });
+                let start_at = start_at.position(src, &settings, &resume);
                 // Paused until the window exists, so sound doesn't start
                 // before there is anything to see.
                 player.load(src.clone(), LoadOptions { start_at, start_paused: true, ..Default::default() });
@@ -434,7 +519,7 @@ impl Boot {
             sources,
             playlist_library,
             start_index,
-            restored_position,
+            start_at,
             started,
         }
     }
@@ -453,7 +538,7 @@ impl PlayerView {
             sources,
             playlist_library,
             start_index,
-            restored_position,
+            start_at,
             started,
         } = boot;
         log::debug!("startup: creating player view at {:.0} ms", crate::ms_since_start());
@@ -490,11 +575,12 @@ impl PlayerView {
         })
         .detach();
         // Cache previews wake the UI as soon as the first JPEG is available.
-        let (preview_tx, mut preview_rx) = futures::channel::mpsc::unbounded();
+        let (wake, mut woken) = futures::channel::mpsc::unbounded();
+        let waker = super::worker::Waker::new(wake);
         cx.spawn_in(window, async move |this, cx| {
-            while preview_rx.next().await.is_some() {
-                while preview_rx.try_recv().is_ok() {}
-                if this.update_in(cx, |v, _, cx| v.refresh_playlist_hover(cx)).is_err() && this.upgrade().is_none() {
+            while woken.next().await.is_some() {
+                while woken.try_recv().is_ok() {}
+                if this.update_in(cx, |v, _, cx| v.on_woken(cx)).is_err() && this.upgrade().is_none() {
                     break;
                 }
             }
@@ -616,7 +702,6 @@ impl PlayerView {
             playlist: Playlist::new(modes.repeat.unwrap_or(settings.repeat), modes.shuffle.unwrap_or(settings.shuffle)),
             playlist_library,
             playlist_save_at: Instant::now(),
-            show_playlist: settings.show_playlist,
             playlist_autohide_open: false,
             fs_playlist: false,
             in_fullscreen: window.is_fullscreen(),
@@ -629,8 +714,7 @@ impl PlayerView {
             frame: None,
             frame_size: (0, 0),
             retired: VecDeque::new(),
-            sub_images: HashMap::new(),
-            outlined_sub_images: HashMap::new(),
+            sub_images: Default::default(),
             subs: Vec::new(),
             video_bounds,
             control_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -660,9 +744,11 @@ impl PlayerView {
             timeline_edge_drag: false,
             seek_hover: None,
             thumbnails: Default::default(),
-            playlist_previews: super::playlist_thumbnails::PlaylistPreviews::with_wake(preview_tx),
-            cache_badges: Default::default(),
-            album_art: Default::default(),
+            playlist_previews: super::playlist_thumbnails::PlaylistPreviews::new(waker.clone()),
+            cache_badges: super::cache_badges::CacheBadges::new(waker.clone()),
+            album_art: super::album_art::AlbumArt::new(waker.clone()),
+            waker,
+            prune_generation: false,
             scrub: None,
             playlist_selection: Default::default(),
             playlist_hovered: None,
@@ -682,9 +768,11 @@ impl PlayerView {
             tabs_scroll: gpui::ScrollHandle::new(),
             bar_drag: gpui::WeakEntity::new_invalid(),
             dvd_titles: None,
+            disc_drives: None,
+            disc_watch: None,
             disc_scan: None,
-            reading_disc: false,
-            fitted_for: None,
+            reading_disc: None,
+            disc_reads: 0,
             auto_fitted: false,
             own_size: window.viewport_size(),
             pending_fit: None,
@@ -710,9 +798,12 @@ impl PlayerView {
             hidden_to_tray: false,
             screen_awake: crate::inhibit::SleepInhibitor::new(),
             wheel: Wheel::default(),
+            finds: Default::default(),
+            stop_probing: Default::default(),
             next_subs: Vec::new(),
             resumed_at: None,
             resume_save_at: Instant::now(),
+            primary,
             deactivated_at: None,
             refresh_playlists_at: None,
             settings,
@@ -723,9 +814,12 @@ impl PlayerView {
             v.playlist.add(sources);
             v.probe_playlist(cx);
             if let Some(index) = start_index {
-                let paused = restored_position.is_some() || v.settings.start_paused;
-                v.start_item_at(index, !started, paused, restored_position, window, cx);
-                if started && !paused {
+                let paused = matches!(start_at, StartAt::Saved(_)) || v.settings.start_paused;
+                v.playlist.choose(index);
+                let load = v.make_current(index, start_at, paused, window, cx);
+                if !started {
+                    v.load(load);
+                } else if !paused {
                     v.player.set_paused(false);
                 }
             }
@@ -736,9 +830,6 @@ impl PlayerView {
             let _ = this.update(cx, |v: &mut Self, cx| v.refresh_audio_devices(cx));
         })
         .detach();
-        if v.settings.start_fullscreen && !window.is_fullscreen() {
-            window.toggle_fullscreen();
-        }
         #[cfg(target_os = "linux")]
         if crate::integration::is_appimage()
             && !crate::integration::is_integrated()
@@ -825,7 +916,10 @@ impl PlayerView {
                     }
                 }
                 PlayerEvent::Warning(w) => self.osd(w, cx),
-                PlayerEvent::TracksChanged => self.ensure_subtitle(),
+                PlayerEvent::TracksChanged => {
+                    self.ensure_subtitle();
+                    self.preload_subtitle_fonts(cx);
+                }
                 PlayerEvent::ScreenshotSaved(p) => self.osd(format!("Screenshot saved: {}", p.display()), cx),
             }
         }
@@ -838,7 +932,7 @@ impl PlayerView {
     fn on_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let st = self.player.state();
         let Some(media) = st.media.clone() else { return };
-        if let Some(MediaSource::File(path)) = &st.source {
+        if let Some(path) = st.file() {
             self.playlist_previews.invalidate(path);
         }
         let title = media.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| media.source_name.clone());
@@ -848,18 +942,10 @@ impl PlayerView {
         {
             it.duration = Some(media.duration).filter(|d| *d > 0.0);
             it.has_subtitles |= media.tracks.iter().any(|t| t.kind == TrackKind::Subtitle);
-            it.audio_stream = match st.selected.audio {
-                Some(TrackId::Stream(i)) if media.seekable => Some(i),
-                _ => None,
-            };
-            it.video_stream = match st.selected.video {
-                Some(TrackId::Stream(i))
-                    if media.seekable && media.tracks.iter().any(|t| t.id == TrackId::Stream(i) && !t.is_cover_art) =>
-                {
-                    Some(i)
-                }
-                _ => None,
-            };
+            it.audio_stream = st.stream(TrackKind::Audio).filter(|_| media.seekable);
+            it.video_stream = st.stream(TrackKind::Video).filter(|&i| {
+                media.seekable && media.tracks.iter().any(|t| t.id == TrackId::Stream(i) && !t.is_cover_art)
+            });
             if it.title.is_none() {
                 it.title = media.title.clone();
                 it.artist = media.artist.clone();
@@ -870,6 +956,7 @@ impl PlayerView {
             self.osd(format!("Resumed at {}", super::widgets::format_time(pos)), cx);
         }
         self.ensure_subtitle();
+        self.preload_subtitle_fonts(cx);
         self.fit_window_if_needed(window, cx);
     }
 
@@ -878,7 +965,7 @@ impl PlayerView {
             self.resume.forget(&src.key());
         }
         if self.loop_file {
-            self.player.seek(0.0, false, true);
+            self.player.seek_to(0.0);
             self.player.set_paused(false);
             return;
         }
@@ -929,7 +1016,8 @@ impl PlayerView {
         self.armed = want;
     }
 
-    /// The queued item took over from the one that just finished.
+    /// The queued item took over from the one that just finished. Its
+    /// `Loaded` follows (right away, unless it is still opening).
     fn on_advanced(&mut self, src: MediaSource, window: &mut Window, cx: &mut Context<Self>) {
         self.thumbnails.waveform.reset();
         let prev = self.playlist.current;
@@ -941,31 +1029,6 @@ impl PlayerView {
             _ => self.playlist.items.iter().position(|it| it.source == src),
         };
         self.playlist.current = idx;
-        if let Some(i) = idx
-            && let Some(it) = self.playlist.items.get_mut(i)
-        {
-            let st = self.player.state();
-            if let Some(media) = st.media.as_ref() {
-                it.duration = Some(media.duration).filter(|d| *d > 0.0);
-                it.has_subtitles |= media.tracks.iter().any(|t| t.kind == TrackKind::Subtitle);
-                it.audio_stream = match st.selected.audio {
-                    Some(TrackId::Stream(i)) if media.seekable => Some(i),
-                    _ => None,
-                };
-                it.video_stream = match st.selected.video {
-                    Some(TrackId::Stream(i))
-                        if media.seekable
-                            && media.tracks.iter().any(|t| t.id == TrackId::Stream(i) && !t.is_cover_art) =>
-                    {
-                        Some(i)
-                    }
-                    _ => None,
-                };
-            }
-        }
-        if let MediaSource::File(path) = &src {
-            self.playlist_previews.invalidate(path);
-        }
         if idx != prev {
             if let Some(i) = idx {
                 self.playlist_selection.select_if_empty(&self.playlist.items, i);
@@ -989,6 +1052,26 @@ impl PlayerView {
         cx.notify();
     }
 
+    /// Something is there for the playlist's rows, or they want something: no
+    /// need to wait for the next tick.
+    fn on_woken(&mut self, cx: &mut Context<Self>) {
+        if self.update_playlist_rows() {
+            self.redraw_chrome(cx);
+        }
+        self.refresh_playlist_hover(cx);
+    }
+
+    /// Takes in what was read for the playlist's rows, and has read what they
+    /// lack now. Returns whether what a row shows changed.
+    fn update_playlist_rows(&mut self) -> bool {
+        let shown = self.playlist_shown();
+        let inline = shown && self.settings.playlist_thumbnails.inline();
+        let mut changed = self.cache_badges.update(shown);
+        changed |= self.album_art.update(inline && self.settings.album_art);
+        changed |= self.playlist_previews.update_rows(inline);
+        changed
+    }
+
     pub(super) fn refresh_playlist_hover(&mut self, cx: &mut Context<Self>) {
         let visible = self.playlist_shown();
         if self.playlist_previews.update_hover(&self.settings, visible, &self.thumbnails) {
@@ -1003,6 +1086,7 @@ impl PlayerView {
             cx.notify();
         }
         self.update_playlist_autohide(window, cx);
+        self.remember_window(window, cx);
         // A moving picture on screen keeps the screen on. Music, a paused or
         // finished video and a window that isn't shown let it dim and lock
         // as usual (no frames come for a window that isn't drawn).
@@ -1012,17 +1096,13 @@ impl PlayerView {
         let mut changed = self.update_thumbnails(window.is_fullscreen());
         let current = self.player.state();
         let playlist_shown = self.playlist_shown();
-        changed |= self.cache_badges.update(playlist_shown);
-        changed |= self.album_art.update(
-            playlist_shown && self.settings.album_art && self.settings.playlist_thumbnails.inline(),
-            &self.settings.cache_dir(),
-        );
+        changed |= self.update_playlist_rows();
         if self.album_art.take_finished() {
             self.thumbnails.refresh_cache_stats();
         }
         let (playlist_changed, retired) =
             self.playlist_previews.update(&self.settings, playlist_shown, &self.thumbnails, &current);
-        self.retired.extend(retired.into_iter().map(|id| (id, RETIRE_AFTER)));
+        self.retire_images(retired);
         changed |= playlist_changed;
         if let Some(message) = self.playlist_previews.take_message() {
             self.osd(message, cx);
@@ -1035,16 +1115,12 @@ impl PlayerView {
             for (index, it) in self.playlist.items.iter_mut().enumerate() {
                 if matches!(&it.source, MediaSource::File(path) if path == &key.path) {
                     it.duration = Some(duration);
-                    if self.playlist.current != Some(index)
-                        || current.selected.video == Some(TrackId::Stream(key.stream))
-                    {
+                    if self.playlist.current != Some(index) || current.stream(TrackKind::Video) == Some(key.stream) {
                         it.video_stream = Some(key.stream);
                     }
                 }
             }
-            if matches!(&current.source, Some(MediaSource::File(path)) if path == &key.path)
-                && current.selected.video == Some(TrackId::Stream(key.stream))
-            {
+            if current.file() == Some(&key.path) && current.stream(TrackKind::Video) == Some(key.stream) {
                 self.reset_thumbnails();
                 self.update_thumbnails(window.is_fullscreen());
             }
@@ -1136,7 +1212,7 @@ impl PlayerView {
             && b > a
             && self.player.position() >= b
         {
-            self.player.seek(a, false, true);
+            self.player.seek_to(a);
         }
         if let Some((_, t)) = &self.osd
             && t.elapsed() > Duration::from_millis(2200)
@@ -1175,23 +1251,15 @@ impl PlayerView {
 
     fn update_thumbnails(&mut self, fullscreen: bool) -> bool {
         let mut waveform_changed = false;
-        if self.playlist_previews.has_generation() || self.thumbnails.waveform.has_generation() {
-            let current = self.player.with_state(|st| match (&st.source, &st.status) {
-                (Some(MediaSource::File(path)), Status::Loading | Status::Playing | Status::Paused | Status::Ended) => {
-                    Some(path.clone())
-                }
+        if std::mem::take(&mut self.prune_generation)
+            && (self.playlist_previews.has_generation() || self.thumbnails.waveform.has_generation())
+        {
+            let current = self.player.with_state(|st| match st.status {
+                Status::Loading | Status::Playing | Status::Paused | Status::Ended => st.file().map(Path::to_path_buf),
                 _ => None,
             });
             // Do not hold the playback-state mutex while walking the playlist.
-            let paths: HashSet<&Path> = self
-                .playlist
-                .items
-                .iter()
-                .filter_map(|it| match &it.source {
-                    MediaSource::File(path) => Some(path.as_path()),
-                    _ => None,
-                })
-                .collect();
+            let paths: HashSet<&Path> = self.playlist.items.iter().filter_map(PlaylistItem::file).collect();
             let keep = |path: &Path| current.as_deref() == Some(path) || paths.contains(path);
             waveform_changed =
                 self.playlist_previews.retain_generation(keep) | self.thumbnails.waveform.retain_generation(keep);
@@ -1203,27 +1271,18 @@ impl PlayerView {
         }
         let playlist_busy = self.settings.timeline_thumbnails
             && self.player.with_state(|st| {
-                let Some(MediaSource::File(path)) = &st.source else {
-                    return false;
-                };
-                let stream = match st.selected.video {
-                    Some(TrackId::Stream(stream)) => Some(stream),
-                    _ => None,
-                };
-                self.playlist_previews.generating_for(path, stream)
+                st.file().is_some_and(|path| self.playlist_previews.generating_for(path, st.stream(TrackKind::Video)))
             });
         let (changed, retired) = self.thumbnails.update(&self.player, &self.settings, fullscreen, playlist_busy);
-        self.retired.extend(retired.into_iter().map(|id| (id, RETIRE_AFTER)));
+        self.retire_images(retired);
         if let Some((path, generated)) = self.thumbnails.take_completed_path() {
             if generated {
                 self.playlist_previews.invalidate(&path);
                 self.cache_badges.invalidate();
             }
-            let st = self.player.state();
-            if let Some(index) = self.playlist.current
-                && let Some(it) = self.playlist.items.get_mut(index)
+            if let Some(stream) = self.player.with_state(|st| st.stream(TrackKind::Video))
+                && let Some(it) = self.playlist.current.and_then(|i| self.playlist.items.get_mut(i))
                 && matches!(&it.source, MediaSource::File(p) if p == &path)
-                && let Some(TrackId::Stream(stream)) = st.selected.video
             {
                 it.video_stream = Some(stream);
             }
@@ -1231,108 +1290,54 @@ impl PlayerView {
         changed || waveform_changed
     }
 
-    pub(super) fn regenerate_playlist_thumbnails(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let stream = self.player.with_state(|st| {
-            if matches!(&st.source, Some(MediaSource::File(p)) if p == &path)
-                && let Some(TrackId::Stream(stream)) = st.selected.video
-            {
-                return Some(stream);
-            }
-            None
-        });
-        self.playlist_previews.regenerate(path, stream);
-        cx.notify();
-    }
-
-    /// Queue missing or explicitly requested thumbnails for local playlist items.
-    pub(super) fn generate_playlist_items(&mut self, ids: Option<&[u64]>, missing_only: bool, cx: &mut Context<Self>) {
-        self.generate_playlist_thumbnail_jobs(ids, missing_only, false, cx);
-    }
-
-    pub(super) fn generate_playlist_representatives(&mut self, ids: Option<&[u64]>, cx: &mut Context<Self>) {
-        self.generate_playlist_thumbnail_jobs(ids, true, true, cx);
-    }
-
-    fn generate_playlist_thumbnail_jobs(
-        &mut self,
-        ids: Option<&[u64]>,
-        missing_only: bool,
-        single: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if !single && !self.settings.timeline_thumbnails {
-            return;
-        }
-        let jobs: Vec<_> = self
-            .playlist
+    /// The files among items `ids` (or all) that may have a `kind` stream, each
+    /// with the one that plays.
+    fn playlist_files(&self, ids: Option<&[u64]>, kind: TrackKind) -> Vec<(PathBuf, Option<usize>)> {
+        let ids: Option<HashSet<u64>> = ids.map(|ids| ids.iter().copied().collect());
+        // Another track may have been picked for the one playing.
+        let playing = self.player.with_state(|st| Some((st.file()?.to_path_buf(), st.stream(kind)?)));
+        self.playlist
             .items
             .iter()
-            .filter(|it| ids.is_none_or(|ids| ids.contains(&it.id)))
+            .filter(|it| ids.as_ref().is_none_or(|ids| ids.contains(&it.id)))
             .filter_map(|it| {
-                let MediaSource::File(path) = &it.source else {
-                    return None;
+                let (wanted, stream) = match kind {
+                    TrackKind::Audio => (it.may_have_audio(), it.audio_stream),
+                    _ => (it.may_have_video(), it.video_stream),
                 };
-                if it.probed && it.duration.is_some() && it.video_stream.is_none() {
-                    return None;
-                }
-                Some((path.clone(), it.video_stream))
+                let path = it.file().filter(|_| wanted)?;
+                let picked = playing.as_ref().filter(|(playing, _)| playing == path).map(|(_, stream)| *stream);
+                Some((path.to_path_buf(), picked.or(stream)))
             })
-            .collect();
-        for (path, stream) in jobs {
-            let selected_stream = self.player.with_state(|st| {
-                if matches!(&st.source, Some(MediaSource::File(p)) if p == &path)
-                    && let Some(TrackId::Stream(stream)) = st.selected.video
-                {
-                    return Some(stream);
-                }
-                stream
-            });
-            if single {
-                self.playlist_previews.generate_representative(path, selected_stream);
-            } else if missing_only {
-                self.playlist_previews.generate_missing(path, selected_stream);
-            } else {
-                self.playlist_previews.regenerate(path, selected_stream);
-            }
+            .collect()
+    }
+
+    /// Makes the pictures of playlist items (all without `ids`): the missing
+    /// ones, or all anew with `force`.
+    pub(super) fn generate_playlist_pictures(
+        &mut self,
+        ids: Option<&[u64]>,
+        make: Make,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if make == Make::Filmstrip && !self.settings.timeline_thumbnails {
+            return;
+        }
+        for (path, stream) in self.playlist_files(ids, TrackKind::Video) {
+            self.playlist_previews.enqueue(Request { path, stream, make, force });
         }
         cx.notify();
     }
 
-    /// Explicit waveform jobs use a separate FIFO and never change playback.
-    pub(super) fn generate_playlist_waveforms(
-        &mut self,
-        ids: Option<&[u64]>,
-        missing_only: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// Likewise their waveforms. Explicit waveform jobs use a separate FIFO
+    /// and never change playback.
+    pub(super) fn generate_playlist_waveforms(&mut self, ids: Option<&[u64]>, force: bool, cx: &mut Context<Self>) {
         if !self.settings.timeline_waveform {
             return;
         }
-        let jobs: Vec<_> = self
-            .playlist
-            .items
-            .iter()
-            .filter(|it| ids.is_none_or(|ids| ids.contains(&it.id)))
-            .filter_map(|it| {
-                let MediaSource::File(path) = &it.source else {
-                    return None;
-                };
-                if it.probed && it.duration.is_some() && it.audio_stream.is_none() {
-                    return None;
-                }
-                Some((path.clone(), it.audio_stream))
-            })
-            .collect();
-        for (path, stream) in jobs {
-            let stream = self.player.with_state(|st| {
-                if matches!(&st.source, Some(MediaSource::File(p)) if p == &path)
-                    && let Some(TrackId::Stream(i)) = st.selected.audio
-                {
-                    return Some(i);
-                }
-                stream
-            });
-            self.thumbnails.waveform.enqueue(path, stream, &self.settings, !missing_only);
+        for (path, stream) in self.playlist_files(ids, TrackKind::Audio) {
+            self.thumbnails.waveform.enqueue(path, stream, &self.settings, force);
         }
         self.update_thumbnails(self.in_fullscreen);
         cx.notify();
@@ -1340,18 +1345,10 @@ impl PlayerView {
 
     /// The display indices are also used by keyboard navigation and selection.
     pub(super) fn visible_playlist_indices(&self, cx: &App) -> Vec<usize> {
-        let query = if self.playlist_filter_open {
-            self.inputs
-                .get("playlist_filter")
-                .map(|input| input.read(cx).text().trim().to_lowercase())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if query.is_empty() {
-            (0..self.playlist.items.len()).collect()
-        } else {
-            self.playlist
+        match self.playlist_filter(cx) {
+            None => (0..self.playlist.items.len()).collect(),
+            Some(query) => self
+                .playlist
                 .items
                 .iter()
                 .enumerate()
@@ -1362,7 +1359,7 @@ impl PlayerView {
                         || item.artist.as_ref().is_some_and(|a| a.to_lowercase().contains(&query)))
                     .then_some(i)
                 })
-                .collect()
+                .collect(),
         }
     }
 
@@ -1385,7 +1382,7 @@ impl PlayerView {
             return;
         }
         self.playlist_filter_open = true;
-        let input = self.input("playlist_filter", "Filter playlist…", window, cx);
+        let input = self.input(Field::PlaylistFilter, window, cx);
         window.focus(&input.focus_handle(cx));
     }
 
@@ -1473,15 +1470,28 @@ impl PlayerView {
             self.stop(window, cx);
         }
         self.playlist.remove_ids(&ids);
-        self.playlist_selection.remove(&ids);
-        if self.playlist_hovered.is_some_and(|id| ids.contains(&id)) {
-            self.playlist_hovered = None;
-        }
-        if self.playlist_previews.hover.as_ref().is_some_and(|h| ids.contains(&h.id)) {
-            self.playlist_previews.hover = None;
-        }
+        self.forget_playlist_items(&ids);
         self.update_next();
         cx.notify();
+    }
+
+    /// Items `gone` left the playlist: they can't be selected or hovered, and
+    /// need no previews.
+    fn forget_playlist_items(&mut self, gone: &HashSet<u64>) {
+        self.prune_generation = true;
+        self.playlist_selection.remove(gone);
+        self.playlist_hovered.take_if(|id| gone.contains(id));
+        self.playlist_previews.hover.take_if(|h| gone.contains(&h.id));
+    }
+
+    /// Removes every item, here and not in the saved playlist.
+    pub(super) fn clear_playlist(&mut self) {
+        std::mem::take(&mut self.stop_probing).store(true, Ordering::Relaxed);
+        self.prune_generation = true;
+        self.playlist.clear();
+        self.playlist_selection.clear();
+        self.playlist_hovered = None;
+        self.playlist_previews.hover = None;
     }
 
     pub(super) fn move_playlist_items(&mut self, ids: &[u64], up: bool, cx: &mut Context<Self>) {
@@ -1499,13 +1509,16 @@ impl PlayerView {
     }
 
     pub(super) fn regenerate_thumbnails(&mut self, cx: &mut Context<Self>) {
-        if let Some(MediaSource::File(path)) = self.player.with_state(|st| st.source.clone()) {
-            self.regenerate_playlist_thumbnails(path, cx);
+        let playing = self.player.with_state(|st| Some((st.file()?.to_path_buf(), st.stream(TrackKind::Video))));
+        if let Some((path, stream)) = playing {
+            self.playlist_previews.enqueue(Request { path, stream, make: Make::Filmstrip, force: true });
+            cx.notify();
         }
     }
 
     fn reset_thumbnails(&mut self) {
-        self.retired.extend(self.thumbnails.reset().into_iter().map(|id| (id, RETIRE_AFTER)));
+        let retired = self.thumbnails.reset();
+        self.retire_images(retired);
         self.seek_hover = None;
     }
 
@@ -1530,27 +1543,27 @@ impl PlayerView {
         }
     }
 
-    /// Frees the texture of a picture no longer shown, a few frames later.
-    /// A picture that was never drawn has none: it is just dropped.
-    /// (Retiring those would pile up while the window isn't drawn.)
     /// Frees textures a few frames from now (see `retire_textures`).
     pub(super) fn retire_images(&mut self, ids: impl IntoIterator<Item = ImageId>) {
         self.retired.extend(ids.into_iter().map(|id| (id, RETIRE_AFTER)));
     }
 
+    /// Frees the texture of a picture no longer shown. One that was never
+    /// drawn has none: it is just dropped. (Retiring those would pile up
+    /// while the window isn't drawn.)
     fn retire_frame(&mut self, old: Option<Arc<RenderImage>>) {
         if let Some(old) = old
             && self.frame_painted
         {
-            self.retired.push_back((old.id, RETIRE_AFTER));
+            self.retire_images([old.id]);
         }
         self.frame_painted = false;
     }
 
     pub fn retire_textures(&mut self, window: &mut Window) {
         self.last_render = Instant::now();
-        self.retired.extend(self.thumbnails.waveform.take_retired_images().into_iter().map(|id| (id, RETIRE_AFTER)));
-        self.retired.extend(self.thumbnails.take_retired_barcode_images().into_iter().map(|id| (id, RETIRE_AFTER)));
+        self.retire_images(self.thumbnails.waveform.take_retired_images());
+        self.retire_images(self.thumbnails.take_retired_barcode_images());
         if self.video_hidden && !self.hidden_to_tray {
             self.video_hidden = false;
             self.player.set_video_hidden(false);
@@ -1565,37 +1578,6 @@ impl PlayerView {
             let mut stub = RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(1, 1))]);
             stub.id = id;
             let _ = window.drop_image(Arc::new(stub));
-        }
-    }
-
-    /// Frees subtitle bitmaps not shown for a while (counted in chrome
-    /// renders, which show them).
-    pub fn age_sub_images(&mut self) {
-        let stale: Vec<u64> = self
-            .sub_images
-            .iter_mut()
-            .filter_map(|(id, (_, age))| {
-                *age += 1;
-                (*age > 30).then_some(*id)
-            })
-            .collect();
-        for id in stale {
-            if let Some((img, _)) = self.sub_images.remove(&id) {
-                self.retired.push_back((img.id, RETIRE_AFTER));
-            }
-        }
-        let stale_outlined: Vec<u64> = self
-            .outlined_sub_images
-            .iter_mut()
-            .filter_map(|(key, (_, _, _, age))| {
-                *age += 1;
-                (*age > 30).then_some(*key)
-            })
-            .collect();
-        for key in stale_outlined {
-            if let Some((img, _, _, _)) = self.outlined_sub_images.remove(&key) {
-                self.retired.push_back((img.id, RETIRE_AFTER));
-            }
         }
     }
 
@@ -1804,17 +1786,20 @@ impl PlayerView {
     }
 
     fn restore_playlist_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.call_off_finds() {
+            self.osd("Files still being looked for were not added", cx);
+        }
         let snapshot = self.playlist_library.snapshot().clone();
-        self.playlist.clear(); // Keep the monotonic item IDs used by asynchronous probes.
-        self.playlist_selection.clear();
-        self.playlist_hovered = None;
-        self.playlist_previews.hover = None;
+        self.clear_playlist(); // Keep the monotonic item IDs used by asynchronous probes.
         self.armed = None;
         self.apply_modes();
+        let (start, start_at) = playlist_start(&snapshot, &self.settings);
         self.playlist.add(snapshot.sources);
         self.probe_playlist(cx);
-        if let Some(index) = snapshot.current {
-            self.start_item_at(index, true, true, Some(snapshot.position), window, cx);
+        if let Some(index) = start {
+            self.playlist.choose(index);
+            let load = self.make_current(index, start_at, true, window, cx);
+            self.load(load);
         }
         if let Err(err) = self.playlist_library.flush() {
             self.osd(format!("Could not save playlists: {err}"), cx);
@@ -1837,13 +1822,7 @@ impl PlayerView {
                 for it in &self.playlist.items {
                     gone.remove(&it.id);
                 }
-                self.playlist_selection.remove(&gone);
-                if self.playlist_hovered.is_some_and(|id| gone.contains(&id)) {
-                    self.playlist_hovered = None;
-                }
-                if self.playlist_previews.hover.as_ref().is_some_and(|h| gone.contains(&h.id)) {
-                    self.playlist_previews.hover = None;
-                }
+                self.forget_playlist_items(&gone);
                 self.probe_playlist(cx);
             }
         }
@@ -1853,21 +1832,32 @@ impl PlayerView {
     }
 
     pub(super) fn prompt_open_playlist_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Open playlist file".into()),
             filters: super::file_types::playlists(),
-        });
-        cx.spawn_in(window, async move |this, cx| match rx.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update_in(cx, |v, window, cx| v.open_playlist_files(paths, window, cx));
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |v, cx| v.osd(format!("File dialog failed: {e}"), cx));
-            }
-            _ => {}
+        };
+        self.pick_paths(options, window, cx, |v, paths, window, cx| v.open_playlist_files(paths, window, cx));
+    }
+
+    /// Asks for files or folders, and passes on the ones chosen (if any).
+    pub(super) fn pick_paths(
+        &mut self,
+        options: PathPromptOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let rx = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = rx.await;
+            let _ = this.update_in(cx, |v, window, cx| match chosen {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => then(v, paths, window, cx),
+                Ok(Err(e)) => v.osd(format!("File dialog failed: {e}"), cx),
+                _ => {}
+            });
         })
         .detach();
     }
@@ -1899,12 +1889,29 @@ impl PlayerView {
         }
     }
 
+    /// Notes how the window is, for the next one (written by `save_state`).
+    fn remember_window(&mut self, window: &Window, cx: &App) {
+        // Hidden in the tray it stays how it was.
+        if !self.primary || self.hidden_to_tray {
+            return;
+        }
+        let bounds = window.window_bounds().get_bounds();
+        let wayland = cfg!(target_os = "linux") && cx.compositor_name() == "Wayland";
+        let last = &mut self.settings.window;
+        last.size = Some((bounds.size.width.into(), bounds.size.height.into()));
+        last.position = (!wayland).then(|| (bounds.origin.x.into(), bounds.origin.y.into()));
+        last.maximized = window.is_maximized();
+        last.fullscreen = window.is_fullscreen();
+        if let Some(id) = window.session_id() {
+            last.session = Some(id);
+        }
+    }
+
     pub fn save_state(&mut self) {
         self.save_current_position();
         self.save_playlist_session(true, false);
         self.settings.volume = self.player.volume();
         self.settings.muted = self.player.muted();
-        self.settings.show_playlist = self.show_playlist;
         self.settings.save();
         self.saved_volume = (self.settings.volume, self.settings.muted);
         self.resume.save();
@@ -1913,8 +1920,9 @@ impl PlayerView {
     /// Plays playlist item `idx` because the user chose it (paused instead
     /// if "Start files paused" is on).
     pub fn play_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.supersede_opens();
         self.playlist.choose(idx);
-        self.start_item(idx, true, self.settings.start_paused, window, cx);
+        self.start_item(idx, self.settings.start_paused, window, cx);
     }
 
     /// Something is open, or there is something to play.
@@ -1932,42 +1940,49 @@ impl PlayerView {
     pub fn play_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_idle() {
             self.player.toggle_pause();
-        } else if self.can_play() && !self.reading_disc && !self.playlist.items.is_empty() {
+        } else if self.can_play() && self.reading_disc.is_none() && !self.playlist.items.is_empty() {
             let i = self.playlist.current.unwrap_or(0);
             self.playlist.choose(i);
-            self.start_item(i, true, false, window, cx);
+            self.start_item(i, false, window, cx);
         }
     }
 
     /// Moves on to item `idx` by itself (the previous one ended or failed):
     /// always plays.
     fn continue_to(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_item(idx, true, false, window, cx);
+        self.start_item(idx, false, window, cx);
     }
 
-    /// Makes `idx` the current item. With `load` false the engine is
-    /// already playing it (started early by [`Boot`]).
-    fn start_item(&mut self, idx: usize, load: bool, paused: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_item_at(idx, load, paused, None, window, cx);
+    /// Plays item `idx`, from where it was left.
+    fn start_item(&mut self, idx: usize, paused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let load = self.make_current(idx, StartAt::Resume, paused, window, cx);
+        self.load(load);
     }
 
-    fn start_item_at(
+    fn load(&mut self, load: Option<(MediaSource, LoadOptions)>) {
+        if let Some((source, options)) = load {
+            self.player.load(source, options);
+        }
+    }
+
+    /// Makes `idx` the current item. Returns what the engine has to load for
+    /// it: nothing if a disc has to be read first (it plays by itself then).
+    fn make_current(
         &mut self,
         idx: usize,
-        load: bool,
+        start: StartAt,
         paused: bool,
-        restored_position: Option<Option<f64>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(item) = self.playlist.items.get(idx).cloned() else { return };
+    ) -> Option<(MediaSource, LoadOptions)> {
+        let item = self.playlist.items.get(idx)?.clone();
+        // A disc still being read for another item isn't wanted any more.
+        self.reading_disc = None;
+        self.prune_generation = true;
         let external_subs = std::mem::take(&mut self.next_subs);
         self.thumbnails.waveform.reset();
         self.reset_thumbnails();
         self.save_current_position();
-        if restored_position.is_some() {
-            self.playlist.choose(idx);
-        }
         self.playlist.current = Some(idx);
         self.playlist_selection.select_if_empty(&self.playlist.items, idx);
         self.ab_loop = (None, None);
@@ -1976,27 +1991,20 @@ impl PlayerView {
         self.retire_frame(old);
         self.subs.clear();
         if let MediaSource::Dvd { path, title: 0, .. } = &item.source
-            && !self.dvd_menus_on()
+            && !engine::dvd_menus_available()
         {
             self.open_dvd_auto(path.clone(), window, cx);
-            return;
+            return None;
         }
         if let MediaSource::Cd { device, track: 0 } = &item.source {
-            self.open_audio_cd(device.clone(), idx, paused, window, cx);
-            return;
+            self.open_audio_cd(device.clone(), paused, window, cx);
+            return None;
         }
         self.load_counter += 1;
         // A new load drops whatever was queued in the engine.
         self.armed = None;
-        let start_at = restored_position
-            .unwrap_or_else(|| if self.settings.resume_playback { self.resume.get(&item.source.key()) } else { None });
+        let start_at = start.position(&item.source, &self.settings, &self.resume);
         self.resumed_at = start_at;
-        if load {
-            self.player.load(
-                item.source.clone(),
-                LoadOptions { start_at, external_subs, start_paused: paused, ..Default::default() },
-            );
-        }
         match &item.source {
             // One entry for the whole disc, not one per track.
             MediaSource::Cd { device, .. } => {
@@ -2008,12 +2016,13 @@ impl PlayerView {
         // The title list (for the DVD Titles menu); a disc played with its
         // menus has its own, and reading it meanwhile would make the drive seek.
         if let MediaSource::Dvd { path, title, .. } = &item.source
-            && (*title > 0 || !self.dvd_menus_on())
-            && self.dvd_titles.as_ref().map(|(p, _)| p != path).unwrap_or(true)
+            && (*title > 0 || !engine::dvd_menus_available())
+            && self.dvd_titles.as_ref().is_none_or(|(p, _)| p != path)
         {
             self.probe_dvd_titles(path.clone(), None, window, cx);
         }
         cx.notify();
+        Some((item.source, LoadOptions { start_at, external_subs, start_paused: paused, ..Default::default() }))
     }
 
     /// Reloads the current item at the current position (after settings
@@ -2051,8 +2060,7 @@ impl PlayerView {
             self.osd("No playable files found", cx);
             return;
         }
-        let append = self.settings.open_mode == crate::settings::OpenMode::Append && !self.playlist.items.is_empty();
-        if !append {
+        if !self.opens_append() || self.playlist.items.is_empty() {
             self.replace_playlist();
             self.playlist_library.offer_modes(modes);
             self.apply_modes();
@@ -2065,13 +2073,12 @@ impl PlayerView {
     /// Empties the playlist for media that replaces it. A playlist the user
     /// named or linked is saved and left as it is: they go into another one.
     pub(super) fn replace_playlist(&mut self) {
+        self.call_off_finds();
         self.save_current_position();
         self.save_playlist_session(true, false);
         self.playlist_library.make_room();
         self.apply_modes();
-        self.playlist.clear();
-        self.playlist_selection.clear();
-        self.playlist_hovered = None;
+        self.clear_playlist();
     }
 
     /// Media sent by another launch while this window is open.
@@ -2107,22 +2114,36 @@ impl PlayerView {
     /// Inserts into the playlist before index `at` without interrupting
     /// playback (starts playing if nothing is).
     pub fn enqueue_at(&mut self, at: usize, sources: Vec<MediaSource>, window: &mut Window, cx: &mut Context<Self>) {
-        if sources.is_empty() {
-            return;
-        }
-        let was_empty = self.playlist.items.is_empty();
+        let idle = self.playlist.items.is_empty() || self.is_idle();
         let n = sources.len();
-        let range = self.playlist.insert(at, sources);
-        self.probe_playlist(cx);
-        if was_empty || self.is_idle() {
-            self.play_index(range.start, window, cx);
+        let Some(first) = self.add_sources(at, sources, cx) else { return };
+        if idle {
+            self.playlist.choose(first);
+            self.start_item(first, self.settings.start_paused, window, cx);
         } else {
             self.osd(format!("Added {n} item(s) to the playlist"), cx);
         }
     }
 
+    /// Inserts into the playlist before index `at`, and plays nothing.
+    /// Returns the index of the first one added.
+    pub(super) fn add_sources(
+        &mut self,
+        at: usize,
+        sources: Vec<MediaSource>,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if sources.is_empty() {
+            return None;
+        }
+        let range = self.playlist.insert(at, sources);
+        self.probe_playlist(cx);
+        cx.notify();
+        Some(range.start)
+    }
+
     /// The folder file dialogs start in.
-    fn remember_dir(&mut self, path: Option<&PathBuf>) {
+    pub(super) fn remember_dir(&mut self, path: Option<&PathBuf>) {
         // (A name that isn't UTF-8 can't be written to the settings.)
         if let Some(d) = path.and_then(|p| p.parent()).filter(|d| d.to_str().is_some()) {
             self.settings.last_dir = Some(d.to_path_buf());
@@ -2153,9 +2174,8 @@ impl PlayerView {
             self.osd(format!("Subtitles: {}", names.join(", ")), cx);
             return;
         }
-        self.next_subs = subs;
         self.remember_dir(paths.first());
-        self.open_sources(playlist::open_paths(&paths), window, cx);
+        self.open_media(move || playlist::open_paths(&paths), subs, window, cx);
     }
 
     fn probe_playlist(&mut self, cx: &mut Context<Self>) {
@@ -2175,24 +2195,29 @@ impl PlayerView {
         // A few workers (probing is mostly waiting on the disk), with results
         // shown as they arrive rather than after the whole list.
         let cfg = self.engine_config();
+        let auto = AutoGenerate::new(&self.settings);
         let queue = Arc::new(parking_lot::Mutex::new(VecDeque::from(todo)));
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
         for _ in 0..workers {
-            let (queue, tx, cfg) = (queue.clone(), tx.clone(), cfg.clone());
-            cx.background_executor()
-                .spawn(async move {
-                    loop {
-                        let job = queue.lock().pop_front();
-                        let Some((id, s)) = job else {
-                            break;
-                        };
-                        if tx.unbounded_send((id, engine::probe::probe(&s, &cfg))).is_err() {
-                            break; // the window closed
-                        }
+            let (queue, tx, cfg, stop) = (queue.clone(), tx.clone(), cfg.clone(), self.stop_probing.clone());
+            let work = move || {
+                super::background_priority::lower();
+                while !stop.load(Ordering::Relaxed) {
+                    let job = queue.lock().pop_front();
+                    let Some((id, source)) = job else { break };
+                    let Some(result) = engine::probe::probe(&source, &cfg) else { continue };
+                    let cached = auto.cached(&source, &result);
+                    if tx.unbounded_send((id, result, cached)).is_err() {
+                        break; // the window closed
                     }
-                })
-                .detach();
+                }
+            };
+            // (Threads of its own: a long list would keep GPUI's background
+            // threads from everything else, all of them on a small machine.)
+            if let Err(e) = std::thread::Builder::new().name("probe".into()).spawn(work) {
+                log::warn!("could not start probing the playlist: {e}");
+            }
         }
         drop(tx);
         cx.spawn(async move |this, cx| {
@@ -2202,43 +2227,8 @@ impl PlayerView {
                     batch.push(r);
                 }
                 let applied = this.update(cx, |v, cx| {
-                    for (id, r) in batch {
-                        if let (Some(it), Some(r)) = (v.playlist.items.iter_mut().find(|i| i.id == id), r) {
-                            it.duration = Some(r.duration).filter(|d| *d > 0.0);
-                            if it.video_stream.is_none() {
-                                it.video_stream = r.video_stream;
-                            }
-                            if it.audio_stream.is_none() {
-                                it.audio_stream = r.audio_stream;
-                            }
-                            it.has_subtitles |= r.has_subtitles;
-                            it.title = it.title.take().or(r.title);
-                            it.artist = it.artist.take().or(r.artist);
-                            if let MediaSource::File(path) = &it.source
-                                && let Some(stream) = it.audio_stream
-                                && it.duration.is_some_and(|d| d.is_finite() && d > 0.0)
-                                && (if it.video_stream.is_some() {
-                                    v.settings.waveform_auto_video
-                                } else {
-                                    v.settings.waveform_auto_audio
-                                })
-                            {
-                                v.thumbnails.waveform.enqueue(path.clone(), Some(stream), &v.settings, false);
-                            }
-                            if let MediaSource::File(path) = &it.source
-                                && let Some(stream) = it.video_stream
-                                && it.duration.is_some_and(|d| d.is_finite() && d > 0.0)
-                            {
-                                if v.settings.timeline_thumbnails && v.settings.filmstrip_auto_video {
-                                    v.playlist_previews.generate_missing(path.clone(), Some(stream));
-                                } else if v.settings.playlist_thumbnail_auto_video
-                                    && v.settings.playlist_thumbnails.inline()
-                                {
-                                    // Only the inline playlist modes show this picture.
-                                    v.playlist_previews.generate_representative(path.clone(), Some(stream));
-                                }
-                            }
-                        }
+                    for (id, result, cached) in batch {
+                        v.on_probed(id, result, cached);
                     }
                     cx.notify();
                 });
@@ -2250,93 +2240,99 @@ impl PlayerView {
         .detach();
     }
 
-    pub(super) fn enqueue_paths_at(
-        &mut self,
-        at: usize,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remember_dir(paths.first());
-        let sources = playlist::expand_playlist_paths(&paths);
-        if sources.is_empty() {
-            if !paths.is_empty() {
-                self.osd("No supported media files", cx);
-            }
-            return;
+    /// Item `id` was probed: fills it in, and has what `cached` lacks made for
+    /// it, as far as the settings want that done automatically.
+    fn on_probed(&mut self, id: u64, result: ProbeResult, cached: Cached) {
+        let Some(index) = self.playlist.index_of(id) else { return };
+        let it = &mut self.playlist.items[index];
+        it.duration = Some(result.duration).filter(|d| *d > 0.0);
+        it.video_stream = it.video_stream.or(result.video_stream);
+        it.audio_stream = it.audio_stream.or(result.audio_stream);
+        it.has_subtitles |= result.has_subtitles;
+        it.title = it.title.take().or(result.title);
+        it.artist = it.artist.take().or(result.artist);
+        let Some(path) = it.file().filter(|_| it.duration.is_some_and(f64::is_finite)) else { return };
+        let auto = AutoGenerate::new(&self.settings);
+        // (Another track than the probed one may be playing.)
+        if let Some(stream) = it.audio_stream
+            && auto.waveform(it.video_stream.is_some())
+            && !(cached.waveform && result.audio_stream == Some(stream))
+        {
+            self.thumbnails.waveform.enqueue(path.to_path_buf(), Some(stream), &self.settings, false);
         }
-        self.enqueue_at(at, sources, window, cx);
+        if let Some(stream) = it.video_stream
+            && let Some(make) = auto.pictures
+            && !(cached.pictures && result.video_stream == Some(stream))
+        {
+            let path = path.to_path_buf();
+            self.playlist_previews.enqueue(Request { path, stream: Some(stream), make, force: false });
+        }
     }
 
     pub(super) fn prompt_playlist_add(&mut self, dirs_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: !dirs_mode,
             directories: dirs_mode,
             multiple: true,
             prompt: Some(if dirs_mode { "Add folder" } else { "Add files" }.into()),
             filters: super::file_types::media(),
+        };
+        self.pick_paths(options, window, cx, |v, paths, window, cx| {
+            v.enqueue_paths_at(v.playlist.items.len(), paths, window, cx)
         });
-        cx.spawn_in(window, async move |this, cx| match rx.await {
-            Ok(Ok(Some(paths))) => {
-                let _ =
-                    this.update_in(cx, |v, window, cx| v.enqueue_paths_at(v.playlist.items.len(), paths, window, cx));
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |v, cx| v.osd(format!("File dialog failed: {e}"), cx));
-            }
-            _ => {}
-        })
-        .detach();
     }
 
     pub fn prompt_open(&mut self, dirs_mode: bool, subtitle: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: !dirs_mode,
             directories: dirs_mode,
             multiple: !subtitle,
             prompt: Some(if subtitle { "Load Subtitles" } else { "Open" }.into()),
             filters: if subtitle { super::file_types::subtitles() } else { super::file_types::media() },
+        };
+        self.pick_paths(options, window, cx, move |v, paths, window, cx| {
+            if subtitle {
+                v.player.add_subtitle_file(&paths[0]);
+                v.remember_subtitles(true);
+            } else {
+                v.open_paths(paths, window, cx);
+            }
         });
-        cx.spawn_in(window, async move |this, cx| match rx.await {
-            Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                let _ = this.update_in(cx, |v, window, cx| {
-                    if subtitle {
-                        v.player.add_subtitle_file(&paths[0]);
-                        v.remember_subtitles(true);
-                    } else {
-                        v.open_paths(paths, window, cx);
-                    }
-                });
-            }
-            Ok(Err(e)) => {
-                let _ = this.update(cx, |v, cx| v.osd(format!("File dialog failed: {e}"), cx));
-            }
-            _ => {}
-        })
-        .detach();
+    }
+
+    /// Stops playback to read a disc that plays afterwards. The result only
+    /// counts if `end_disc_read` says so.
+    fn begin_disc_read(&mut self, message: &str, cx: &mut Context<Self>) -> u64 {
+        self.player.stop();
+        self.osd(message, cx);
+        self.disc_reads += 1;
+        self.reading_disc = Some(self.disc_reads);
+        self.disc_reads
+    }
+
+    /// Whether what `read` was for is still wanted.
+    fn end_disc_read(&mut self, read: u64) -> bool {
+        self.reading_disc.take_if(|r| *r == read).is_some()
     }
 
     /// Opens a disc: reads the title list first so the main feature plays.
     pub fn open_dvd_auto(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.reading_disc = true;
-        self.player.stop();
-        self.osd("Reading disc…", cx);
-        self.probe_dvd_titles(path, Some(()), window, cx);
+        let read = self.begin_disc_read("Reading disc…", cx);
+        self.probe_dvd_titles(path, Some(read), window, cx);
     }
 
-    fn probe_dvd_titles(&mut self, path: String, then_play: Option<()>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reads a DVD's titles for the DVD Titles menu. With `then_play` (from
+    /// `begin_disc_read`), the main feature plays next.
+    fn probe_dvd_titles(&mut self, path: String, then_play: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.engine_config();
         let p = path.clone();
         let task = cx.background_executor().spawn(async move { disc::probe_titles(&p, &cfg, 99) });
-        let item = self.current_id();
         cx.spawn_in(window, async move |this, cx| {
             let titles = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 let main = disc::main_title(&titles);
                 v.dvd_titles = Some((path.clone(), titles));
-                // (Unless something else was opened meanwhile.)
-                if then_play.is_some() && v.current_id() == item {
-                    v.reading_disc = false;
+                if then_play.is_some_and(|read| v.end_disc_read(read)) {
                     match main {
                         Some(t) => v.play_dvd_title(path, t, window, cx),
                         None => v.osd("Could not read the disc (no titles found)", cx),
@@ -2346,17 +2342,6 @@ impl PlayerView {
             });
         })
         .detach();
-    }
-
-    /// The current playlist item, to tell later whether it still is.
-    fn current_id(&self) -> Option<u64> {
-        self.playlist.current.and_then(|i| self.playlist.items.get(i)).map(|it| it.id)
-    }
-
-    /// A whole DVD (title 0) starts at its own menu, unless this build
-    /// can't show menus: then it plays the main feature.
-    pub fn dvd_menus_on(&self) -> bool {
-        engine::dvd_menus_available()
     }
 
     /// A DVD playing with its menus shows buttons: arrow keys, Enter and
@@ -2384,16 +2369,34 @@ impl PlayerView {
             self.osd("This build of MavPlayer can't show DVD menus", cx);
             return;
         }
-        self.save_current_position();
-        let src = MediaSource::Dvd { path, title: 0, angle: 1 };
-        if let Some(i) = self.playlist.current {
-            self.playlist.items[i].source = src.clone();
-            self.playlist.items[i].title = None;
-        }
-        self.player.load(src, LoadOptions::default());
-        self.load_counter += 1;
-        cx.notify();
-        let _ = window;
+        self.switch_dvd(MediaSource::Dvd { path, title: 0, angle: 1 }, None, false, window, cx);
+    }
+
+    /// Plays another part of a DVD (a title, or its menus) in place of the
+    /// one playing, or instead of the playlist if that isn't a DVD.
+    fn switch_dvd(
+        &mut self,
+        source: MediaSource,
+        name: Option<String>,
+        paused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.playlist.current.and_then(|i| Some((i, self.playlist.items.get_mut(i)?)));
+        let idx = match current {
+            Some((i, item)) if matches!(item.source, MediaSource::Dvd { .. }) => {
+                item.source = source;
+                item.title = name;
+                i
+            }
+            _ => {
+                self.replace_playlist();
+                self.playlist.add(vec![source]);
+                self.playlist.choose(0);
+                0
+            }
+        };
+        self.start_item(idx, paused, window, cx);
     }
 
     /// Sends a remote-control command to a DVD playing with its menus.
@@ -2416,28 +2419,20 @@ impl PlayerView {
     }
 
     /// Reads an audio CD's track list and puts one playlist item per track
-    /// in place of item `idx` (the whole disc), then plays the first.
-    pub fn open_audio_cd(
-        &mut self,
-        device: String,
-        idx: usize,
-        paused: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reading_disc = true;
-        self.player.stop();
-        self.osd("Reading CD…", cx);
+    /// in place of the current one (the whole disc), then plays the first.
+    fn open_audio_cd(&mut self, device: String, paused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.begin_disc_read("Reading CD…", cx);
         let d = device.clone();
         let task = cx.background_executor().spawn(async move { engine::cdda::read_toc(&d) });
-        let item = self.playlist.items.get(idx).map(|it| it.id);
         cx.spawn_in(window, async move |this, cx| {
             let toc = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
-                // Something else was opened, or the playlist edited, while the
-                // drive was spinning up.
-                let Some(idx) = v.playlist.current.filter(|_| v.current_id() == item) else { return };
-                v.reading_disc = false;
+                // Something else may have been opened while the drive was
+                // spinning up.
+                if !v.end_disc_read(read) {
+                    return;
+                }
+                let Some(idx) = v.playlist.current else { return };
                 let toc = match toc {
                     Ok(t) => t,
                     Err(e) => {
@@ -2493,44 +2488,25 @@ impl PlayerView {
         }
         let first = range.start + first.min(range.len() - 1);
         self.playlist.choose(first);
-        self.start_item(first, true, paused, window, cx);
+        self.start_item(first, paused, window, cx);
     }
 
     pub fn play_dvd_title(&mut self, path: String, title: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let src = MediaSource::Dvd { path, title, angle: 1 };
-        let idx = self.playlist.current.filter(|&i| matches!(self.playlist.items[i].source, MediaSource::Dvd { .. }));
-        match idx {
-            Some(i) => {
-                self.playlist.items[i].source = src.clone();
-                self.playlist.items[i].title = Some(format!("DVD – Title {title}"));
-                let start_at = if self.settings.resume_playback { self.resume.get(&src.key()) } else { None };
-                let start_paused = self.settings.start_paused;
-                self.resumed_at = start_at;
-                self.player.load(src.clone(), LoadOptions { start_at, start_paused, ..Default::default() });
-                self.settings.add_recent(&src);
-                self.load_counter += 1;
-                window.set_window_title(&format!("DVD – Title {title} — MavPlayer"));
-            }
-            None => {
-                self.replace_playlist();
-                self.playlist.add(vec![src]);
-                self.play_index(0, window, cx);
-            }
-        }
-        cx.notify();
+        let paused = self.settings.start_paused;
+        let name = Some(format!("DVD – Title {title}"));
+        self.switch_dvd(MediaSource::Dvd { path, title, angle: 1 }, name, paused, window, cx);
     }
 
     fn fit_window_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Hidden in the tray: fit once shown again (`show_window`).
-        if self.fitted_for == Some(self.load_counter) || self.hidden_to_tray {
+        if self.auto_fitted || self.hidden_to_tray {
             return;
         }
-        self.fitted_for = Some(self.load_counter);
         // Only the window's first video, so later files never move or resize
         // it: on Wayland the compositor re-places a window that grows, and a
         // grown window can run off the screen.
         let video = self.player.with_state(|s| s.video.is_some() && s.media.as_ref().is_some_and(|m| m.has_video()));
-        if self.auto_fitted || !video {
+        if !video {
             return;
         }
         self.auto_fitted = true;
@@ -2577,7 +2553,7 @@ impl PlayerView {
         let (sw, sh) = (f32::from(screen.width) as f64 * 0.85, f32::from(screen.height) as f64 * 0.85);
         let chrome_h =
             f32::from(window.viewport_size().height) as f64 - f32::from(self.video_bounds.get().size.height) as f64;
-        let side = if self.show_playlist && !self.settings.playlist_autohide { 320.0 } else { 0.0 };
+        let side = if self.settings.show_playlist && !self.settings.playlist_autohide { 320.0 } else { 0.0 };
         let k = ((sw - side) / vw).min((sh - chrome_h) / vh).min(1.0);
         vw *= k;
         vh *= k;
@@ -2612,7 +2588,7 @@ impl PlayerView {
 
     /// Whether the playlist is shown (as of the last render's fullscreen state).
     pub(super) fn playlist_enabled(&self) -> bool {
-        if self.fs_playlist_separate(self.in_fullscreen) { self.fs_playlist } else { self.show_playlist }
+        if self.fs_playlist_separate(self.in_fullscreen) { self.fs_playlist } else { self.settings.show_playlist }
     }
 
     pub fn playlist_shown(&self) -> bool {
@@ -2633,10 +2609,7 @@ impl PlayerView {
             return;
         }
         let hovered = window.is_window_hovered();
-        if hovered
-            && self.playlist_filter_open
-            && self.inputs.get("playlist_filter").is_some_and(|input| input.focus_handle(cx).is_focused(window))
-        {
+        if hovered && self.playlist_filter_open && self.playlist_filter_focused(window, cx) {
             return;
         }
         let viewport = window.viewport_size();
@@ -2666,8 +2639,7 @@ impl PlayerView {
         if self.fs_playlist_separate(window.is_fullscreen()) {
             self.fs_playlist = !self.fs_playlist;
         } else {
-            self.show_playlist = !self.show_playlist;
-            self.settings.show_playlist = self.show_playlist;
+            self.settings.show_playlist = !self.settings.show_playlist;
         }
         self.playlist_autohide_open = self.playlist_enabled();
         cx.notify();
@@ -2684,83 +2656,6 @@ impl PlayerView {
                 self.fs_playlist = false;
             }
         }
-    }
-
-    pub fn input(
-        &mut self,
-        key: &'static str,
-        placeholder: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<TextInput> {
-        if let Some(e) = self.inputs.get(key) {
-            return e.clone();
-        }
-        let ph = placeholder.to_string();
-        let e = cx.new(|cx| TextInput::new(cx, ph));
-        let sub = cx.subscribe_in(&e, window, move |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit => this.on_input_submit(key, window, cx),
-            InputEvent::Cancel if key == "volume" => this.finish_volume_edit(false, window, cx),
-            InputEvent::Cancel if key == "playlist_filter" => {
-                this.playlist_filter_open = false;
-                window.focus(&this.playlist_focus);
-                cx.notify();
-            }
-            InputEvent::Cancel => this.close_dialog(window, cx),
-            InputEvent::Changed => this.on_input_changed(key, cx),
-        });
-        self._subs.push(sub);
-        if key == "playlist_filter" {
-            let focus = e.focus_handle(cx);
-            self._subs.push(cx.on_focus(&focus, window, |_, _, cx| cx.notify()));
-            self._subs.push(cx.on_blur(&focus, window, |_, _, cx| cx.notify()));
-        }
-        self.inputs.insert(key, e.clone());
-        e
-    }
-
-    /// The volume as the text field shows it, in percent.
-    fn volume_text(&self) -> String {
-        format!("{:.0}", self.player.volume() * 100.0)
-    }
-
-    /// Swaps the volume percentage for a text field (click on it).
-    pub fn start_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.input("volume", "%", window, cx);
-        let t = self.theme;
-        let pct = self.volume_text();
-        input.update(cx, |i, cx| {
-            i.colors = (t.text, t.text_disabled, t.accent_soft, t.accent);
-            i.set_text(pct, cx);
-        });
-        let fh = input.focus_handle(cx);
-        window.focus(&fh);
-        self.editing_volume = true;
-        // Clicking elsewhere applies what was typed.
-        self.volume_blur = Some(cx.on_blur(&fh, window, |this, window, cx| this.finish_volume_edit(true, window, cx)));
-        cx.notify();
-    }
-
-    /// Ends volume editing; `apply` sets the typed percentage (Enter / blur),
-    /// otherwise it is discarded (Escape). A typed volume may go above the
-    /// maximum in Preferences, up to `engine::MAX_VOLUME`.
-    pub fn finish_volume_edit(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_volume {
-            return;
-        }
-        self.editing_volume = false;
-        self.volume_blur = None;
-        if apply {
-            let text = self.inputs.get("volume").map(|i| i.read(cx).text()).unwrap_or_default();
-            match parse_volume(&text) {
-                // Left as it was: don't round the volume or unmute.
-                Some(_) if text == self.volume_text() => {}
-                Some(pct) => self.apply_volume(pct / 100.0, cx),
-                None => self.osd("Type a volume like 80 or 80%", cx),
-            }
-        }
-        window.focus(&self.focus);
-        cx.notify();
     }
 
     pub fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2789,6 +2684,7 @@ impl PlayerView {
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
         self.update_thumbnails(self.in_fullscreen);
         self.player.set_config(self.engine_config());
+        self.player.set_audio_fx(self.settings.audio_fx.clone());
         icons::set_use_system_theme(self.settings.icon_theme == crate::settings::IconTheme::System);
         self.settings.save();
         cx.notify();
@@ -2830,29 +2726,35 @@ impl PlayerView {
         })
     }
 
-    /// Subtitles are on (the user's choice, kept across files and launches).
-    /// A chosen track is hidden while they are off.
+    /// Makes `subs` the subtitles to show now.
+    pub(super) fn refresh_subs(&mut self) {
+        // A DVD with menus draws its subpictures itself (buttons and forced
+        // subtitles show even with subtitles off).
+        let dvd_nav = self.player.with_state(|s| s.dvd.is_some());
+        if (self.subs_visible() || dvd_nav) && self.player.is_active() {
+            self.player.subtitles_at(self.player.position() - self.sub_delay, &mut self.subs);
+        } else {
+            self.subs.clear();
+        }
+    }
+
     /// Identifies the subtitles on screen now (what `video_area` shows).
     fn subtitle_signature(&mut self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut subs = std::mem::take(&mut self.subs);
-        subs.clear();
-        let dvd_nav = self.player.with_state(|s| s.dvd.is_some());
-        if (self.subs_visible() || dvd_nav) && self.player.is_active() {
-            self.player.subtitles_at(self.player.position() - self.sub_delay, &mut subs);
-        }
+        self.refresh_subs();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for ev in &subs {
+        for ev in &self.subs {
             (ev.start.to_bits(), ev.end.to_bits()).hash(&mut h);
             match &ev.content {
                 crate::engine::SubContent::Text(t) => t.hash(&mut h),
                 crate::engine::SubContent::Bitmap(b) => (Arc::as_ptr(b) as usize).hash(&mut h),
             }
         }
-        self.subs = subs;
         h.finish()
     }
 
+    /// Subtitles are on (the user's choice, kept across files and launches).
+    /// A chosen track is hidden while they are off.
     pub fn subs_visible(&self) -> bool {
         self.settings.show_subtitles
     }
@@ -2888,6 +2790,18 @@ impl PlayerView {
         }
         if let Some(id) = self.best_subtitle() {
             self.player.select_track(TrackKind::Subtitle, Some(id));
+        }
+    }
+
+    /// Reads the font catalog off the UI thread if text subtitles are to be
+    /// shown, before the first one needs it. (Not before: it is several MB.)
+    fn preload_subtitle_fonts(&self, cx: &mut Context<Self>) {
+        let text = self.player.with_state(|s| {
+            let selected = s.selected.subtitle;
+            s.media.as_ref().is_some_and(|m| m.tracks.iter().any(|t| Some(t.id) == selected && t.is_text_subtitle()))
+        });
+        if text && self.subs_visible() {
+            cx.background_executor().spawn(async { super::subtitle_fonts::preload() }).detach();
         }
     }
 
@@ -2935,12 +2849,7 @@ impl PlayerView {
                 .as_ref()
                 .map(|m| m.tracks_of(kind).filter(|t| !t.is_cover_art).map(|t| t.id).collect())
                 .unwrap_or_default();
-            let cur = match kind {
-                TrackKind::Audio => s.selected.audio,
-                TrackKind::Subtitle => s.selected.subtitle,
-                TrackKind::Video => s.selected.video,
-            };
-            (ids, cur)
+            (ids, s.selected.get(kind))
         });
         if ids.is_empty() {
             self.osd(if kind == TrackKind::Audio { "No audio tracks" } else { "No subtitles" }, cx);
@@ -2968,7 +2877,7 @@ impl PlayerView {
         self.apply_volume(v.clamp(0.0, max), cx);
     }
 
-    fn apply_volume(&mut self, v: f64, cx: &mut Context<Self>) {
+    pub(super) fn apply_volume(&mut self, v: f64, cx: &mut Context<Self>) {
         self.player.set_volume(v);
         let v = self.player.volume();
         self.player.set_muted(false);
@@ -2981,17 +2890,19 @@ impl PlayerView {
         self.osd(format!("Speed {}", super::widgets::format_speed(self.player.speed())), cx);
     }
 
-    pub fn set_video_adjust(&mut self, adj: VideoAdjust, cx: &mut Context<Self>) {
-        self.video_adjust = adj.clone();
-        self.player.set_video_adjust(adj);
+    /// Changes the picture's adjustments (colour, rotation, crop, …).
+    pub(super) fn adjust_video(&mut self, change: impl FnOnce(&mut VideoAdjust), cx: &mut Context<Self>) {
+        change(&mut self.video_adjust);
+        self.player.set_video_adjust(self.video_adjust.clone());
         cx.notify();
     }
 
+    /// Jumps `secs` seconds: `precise`ly, or as set in Preferences.
     pub fn seek_relative(&mut self, secs: f64, precise: bool, cx: &mut Context<Self>) {
         if !self.player.is_active() {
             return;
         }
-        self.player.seek(secs, true, precise || self.settings.exact_seeks);
+        self.player.seek_by(secs, self.settings.rough_seeks && !precise);
         let target = (self.player.position()).max(0.0);
         let d = self.player.duration();
         self.osd(format!("{} / {}", super::widgets::format_time(target), super::widgets::format_time(d)), cx);
@@ -2999,120 +2910,70 @@ impl PlayerView {
     }
 
     /// The position the progress bar and time show: under the pointer while
-    /// the bar is dragged and the video hasn't caught up (keyframe seeks lag
-    /// and land near it), otherwise the playback position, which keeps
-    /// moving while the bar is held still.
+    /// the bar is dragged, otherwise the playback position, which moves on
+    /// while the bar is held still.
     pub fn shown_position(&self) -> f64 {
         match &self.scrub {
-            Some(s) if s.sought != Some((s.frac, true)) => s.frac as f64 * self.player.duration(),
+            Some(s) if !s.settled || self.player.paused() => s.frac as f64 * self.player.duration(),
             _ => self.player.position(),
         }
     }
 
-    /// The progress bar was pressed at `f`: seeks there (exactly) and, if
-    /// set to, pauses until it is released.
+    /// The progress bar was pressed at `f`: seeks there and, if set to, pauses
+    /// until it is released.
     pub fn scrub_start(&mut self, f: f32, cx: &mut Context<Self>) {
         let pause = self.settings.seek_drag == crate::settings::SeekDragMode::Pause && !self.player.paused();
         if pause {
             self.player.set_paused(true);
         }
-        let now = Instant::now();
-        self.scrub = Some(Scrub {
-            frac: f,
-            sought: None,
-            last_seek: now,
-            seek_scheduled: false,
-            last_move: now,
-            settle_scheduled: false,
-            resume: pause,
-        });
+        self.scrub = Some(Scrub { frac: f, moved: Instant::now(), settled: true, resume: pause });
         self.seek_hover = Some(f);
         self.seek_fraction(f as f64, cx);
-        if let Some(s) = self.scrub.as_mut() {
-            s.sought = Some((f, true));
-        }
     }
 
-    /// The pointer moved while holding the bar. The bar follows at once;
-    /// the video follows with fast keyframe seeks, at most one per
-    /// [`SCRUB_INTERVAL`], and lands exactly under the pointer once it
-    /// rests for [`SCRUB_SETTLE`].
+    /// The pointer moved while holding the bar. The bar follows at once, the
+    /// video as fast as the pictures under the pointer can be decoded (see
+    /// `Player::seek_to`).
     pub fn scrub_move(&mut self, f: f32, cx: &mut Context<Self>) {
         let Some(s) = self.scrub.as_mut() else { return };
         if s.frac == f {
             return;
         }
         s.frac = f;
-        s.last_move = Instant::now();
+        s.moved = Instant::now();
+        let watched = !std::mem::replace(&mut s.settled, false);
         self.seek_hover = Some(f);
         // Snippets from every position passed would stutter: keep quiet
         // until the pointer rests.
         self.player.set_hushed(true);
-        self.scrub_seek(cx);
-        self.scrub_settle(cx);
-        cx.notify();
-    }
-
-    fn scrub_settle(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.scrub.as_mut() else { return };
-        if s.settle_scheduled || s.sought == Some((s.frac, true)) {
-            return;
-        }
-        let wait = SCRUB_SETTLE.saturating_sub(s.last_move.elapsed());
-        if wait.is_zero() {
-            s.sought = Some((s.frac, true));
-            s.last_seek = Instant::now();
-            let f = s.frac as f64;
-            self.seek_fraction(f, cx);
-            self.player.set_hushed(false);
-            return;
-        }
-        s.settle_scheduled = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |v, cx| {
-                if let Some(s) = v.scrub.as_mut() {
-                    s.settle_scheduled = false;
-                }
-                v.scrub_settle(cx);
-            });
-        })
-        .detach();
-    }
-
-    fn scrub_seek(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.scrub.as_mut() else { return };
-        if s.sought.is_some_and(|(at, _)| at == s.frac) {
-            return;
-        }
-        let wait = SCRUB_INTERVAL.saturating_sub(s.last_seek.elapsed());
-        if wait.is_zero() {
-            s.last_seek = Instant::now();
-            s.sought = Some((s.frac, false));
-            let target = self.player.duration() * s.frac as f64;
-            self.player.seek(target, false, false);
-        } else if !s.seek_scheduled {
-            s.seek_scheduled = true;
+        self.seek_fraction(f as f64, cx);
+        if !watched {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |v, cx| {
-                    if let Some(s) = v.scrub.as_mut() {
-                        s.seek_scheduled = false;
-                    }
-                    v.scrub_seek(cx);
-                });
+                while let Ok(Some(wait)) = this.update(cx, |v, _| v.scrub_settle()) {
+                    cx.background_executor().timer(wait).await;
+                }
             })
             .detach();
         }
     }
 
-    /// The bar was released at `f`: lands exactly there (unless the press
-    /// already did) and resumes playback if the drag paused it.
-    pub fn scrub_end(&mut self, f: f32, cx: &mut Context<Self>) {
-        let Some(s) = self.scrub.take() else { return };
-        if s.sought != Some((f, true)) {
-            self.seek_fraction(f as f64, cx);
+    /// Lets playback be heard once the pointer rests. Returns how long to wait
+    /// before looking again.
+    fn scrub_settle(&mut self) -> Option<Duration> {
+        let s = self.scrub.as_mut()?;
+        let left = SCRUB_SETTLE.saturating_sub(s.moved.elapsed());
+        if !left.is_zero() {
+            return Some(left);
         }
+        s.settled = true;
+        self.player.set_hushed(false);
+        None
+    }
+
+    /// The bar was released at `f`: resumes playback if the drag paused it.
+    pub fn scrub_end(&mut self, f: f32, cx: &mut Context<Self>) {
+        self.scrub_move(f, cx);
+        let Some(s) = self.scrub.take() else { return };
         self.player.set_hushed(false);
         if s.resume && self.player.paused() {
             self.player.set_paused(false);
@@ -3124,14 +2985,14 @@ impl PlayerView {
     pub fn seek_fraction(&mut self, f: f64, cx: &mut Context<Self>) {
         let d = self.player.duration();
         if d > 0.0 {
-            self.player.seek(d * f.clamp(0.0, 1.0), false, true);
+            self.player.seek_to(d * f.clamp(0.0, 1.0));
             cx.notify();
         }
     }
 
     pub fn next_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(n) = self.playlist.next_index(true) {
-            self.start_item(n, true, self.settings.start_paused, window, cx);
+            self.start_item(n, self.settings.start_paused, window, cx);
         } else {
             self.osd("End of playlist", cx);
         }
@@ -3142,15 +3003,23 @@ impl PlayerView {
         // (A live stream has no start to go back to.)
         let restarts = self.player.with_state(|s| s.media.as_ref().is_some_and(|m| m.seekable && !m.is_live));
         if restarts && self.player.position() > 5.0 {
-            self.player.seek(0.0, false, true);
+            self.player.seek_to(0.0);
             return;
         }
         if let Some(p) = self.playlist.prev_index() {
-            self.start_item(p, true, self.settings.start_paused, window, cx);
+            self.start_item(p, self.settings.start_paused, window, cx);
         }
     }
 
+    /// Stops because the user says so: nothing on its way plays either.
+    pub fn stop_by_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.supersede_opens();
+        self.stop(window, cx);
+    }
+
     pub fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading_disc = None;
+        self.prune_generation = true;
         self.save_playlist_session(true, false);
         self.thumbnails.waveform.reset();
         self.reset_thumbnails();
@@ -3178,7 +3047,7 @@ impl PlayerView {
         };
         if let Some(c) = target {
             let (start, title) = (c.start, c.title.clone());
-            self.player.seek(start, false, true);
+            self.player.seek_to(start);
             self.osd(format!("Chapter: {title}"), cx);
         }
     }
@@ -3278,10 +3147,12 @@ impl PlayerView {
             self.osd(msg, cx);
             return;
         }
+        self.close_menu(cx);
+        self.remember_window(window, cx);
         // Saved now, in case the session ends while nothing can be seen.
         self.save_state();
-        self.close_menu(cx);
-        if window.is_fullscreen() {
+        // On macOS, a fullscreen window has a space of its own.
+        if cfg!(target_os = "macos") && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
         window.set_window_visible(false);
@@ -3305,6 +3176,9 @@ impl PlayerView {
         if self.hidden_to_tray {
             self.hidden_to_tray = false;
             window.set_window_visible(true);
+            if cfg!(target_os = "macos") && self.settings.window.fullscreen {
+                window.toggle_fullscreen();
+            }
             // The next render turns picture conversion back on.
             log::debug!("ui: window shown from the tray");
             self.update_tray(cx);
@@ -3380,7 +3254,7 @@ impl PlayerView {
             DiscActivate => |this, _w, cx| this.dvd(DvdCommand::Activate, cx),
             DiscMenu => |this, w, cx| this.dvd_menu(DvdMenu::Root, w, cx),
             DiscTitleMenu => |this, w, cx| this.dvd_menu(DvdMenu::Title, w, cx),
-            Stop => |this, w, cx| this.stop(w, cx),
+            Stop => |this, w, cx| this.stop_by_user(w, cx),
             PlayNext => |this, w, cx| this.next_item(w, cx),
             PlayPrevious => |this, w, cx| this.prev_item(w, cx),
             SeekForward => |this, _w, cx| this.seek_relative(step, false, cx),
@@ -3458,7 +3332,7 @@ impl PlayerView {
             SavePlaylist => |this, w, cx| this.save_playlist(w, cx),
             OpenPlaylistFile => |this, w, cx| this.prompt_open_playlist_file(w, cx),
             ShowPreferences => |this, w, cx| this.show_dialog(Dialog::Settings(Page::General), w, cx),
-            ShowEffects => |this, w, cx| this.show_dialog(Dialog::Effects(0), w, cx),
+            ShowEffects => |this, w, cx| this.show_dialog(Dialog::Effects(EffectsTab::Equalizer), w, cx),
             TogglePlaylist => |this, w, cx| this.toggle_playlist(w, cx),
             PlaylistFocus => |this, w, cx| this.playlist_focus_list(w, cx),
             PlaylistFocusPlayer => |this, w, _cx| w.focus(&this.focus),
@@ -3495,16 +3369,19 @@ impl PlayerView {
             },
             ToggleHwdec => |this, _w, cx| {
                 this.settings.hwdec = if this.settings.hwdec == HwDecode::Off { HwDecode::Always } else { HwDecode::Off };
-                this.apply_settings(cx);
                 this.reload_current(cx);
+                this.apply_settings(cx);
                 let s = if this.settings.hwdec == HwDecode::Off { "Hardware decoding: off" } else { "Hardware decoding: on" };
                 this.osd(s, cx)
             },
             RotateClockwise => |this, _w, cx| {
-                let mut a = this.video_adjust.clone();
-                a.rotation = match a.rotation { Rotation::None => Rotation::R90, Rotation::R90 => Rotation::R180, Rotation::R180 => Rotation::R270, Rotation::R270 => Rotation::None };
-                let deg = match a.rotation { Rotation::None => 0, Rotation::R90 => 90, Rotation::R180 => 180, Rotation::R270 => 270 };
-                this.set_video_adjust(a, cx);
+                let (next, deg) = match this.video_adjust.rotation {
+                    Rotation::None => (Rotation::R90, 90),
+                    Rotation::R90 => (Rotation::R180, 180),
+                    Rotation::R180 => (Rotation::R270, 270),
+                    Rotation::R270 => (Rotation::None, 0),
+                };
+                this.adjust_video(|a| a.rotation = next, cx);
                 this.osd(format!("Rotation {deg}°"), cx)
             },
             ZoomIn => |this, _w, cx| { this.zoom = (this.zoom * 1.1).min(8.0); let z = this.zoom; this.osd(format!("Zoom {:.0}%", z * 100.0), cx) },
@@ -3544,15 +3421,18 @@ impl PlayerView {
         let dir = self.settings.last_dir.clone().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
         let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u"));
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let _ = this.update(cx, |v, cx| {
+            let chosen = rx.await;
+            let _ = this.update(cx, |v, cx| match chosen {
+                Ok(Ok(Some(path))) => {
                     let modes = v.playlist_library.snapshot().modes.or(v.general_modes());
                     match v.playlist.save_m3u(&path, modes) {
                         Ok(()) => v.osd(format!("Playlist saved: {}", path.display()), cx),
                         Err(e) => v.osd(format!("Could not save playlist: {e}"), cx),
                     }
-                });
-            }
+                }
+                Ok(Err(e)) => v.osd(format!("File dialog failed: {e}"), cx),
+                _ => {}
+            });
         })
         .detach();
     }
@@ -3580,30 +3460,37 @@ fn engine_sub_ext(ext: &str) -> bool {
     engine::SUB_EXTS.contains(&ext)
 }
 
-/// Parses a typed volume percentage: "80", "80%", " 72.5 % ".
-pub fn parse_volume(text: &str) -> Option<f64> {
-    let n: f64 = text.trim().trim_end_matches('%').trim().parse().ok()?;
-    (n.is_finite() && n >= 0.0).then_some(n)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_volume;
-
-    #[test]
-    fn volume_parsing() {
-        assert_eq!(parse_volume("80"), Some(80.0));
-        assert_eq!(parse_volume(" 72.5 % "), Some(72.5));
-        assert_eq!(parse_volume("120%"), Some(120.0));
-        assert_eq!(parse_volume("-5"), None);
-        assert_eq!(parse_volume("loud"), None);
-        assert_eq!(parse_volume(""), None);
-    }
-}
-
 /// Two window sizes are the same, give or take rounding.
 fn near(a: gpui::Size<Pixels>, b: gpui::Size<Pixels>) -> bool {
     (f32::from(a.width) - f32::from(b.width)).abs() + (f32::from(a.height) - f32::from(b.height)).abs() < 4.0
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn a_playlist_starts_where_it_was_left_only_when_resuming() {
+        let sources = (0..40).map(|i| MediaSource::File(format!("/m/{i}").into())).collect();
+        let mut saved =
+            PlaylistSnapshot { sources, current: Some(35), position: Some(30.0), modes: PlayModes::default() };
+        let mut settings = Settings { resume_playback: true, ..Settings::default() };
+        let start = |saved: &PlaylistSnapshot, settings: &Settings| {
+            let (index, at) = playlist_start(saved, settings);
+            let StartAt::Saved(position) = at else { panic!("playlists don't use the files' own positions") };
+            (index, position)
+        };
+        assert_eq!(start(&saved, &settings), (Some(35), Some(30.0)));
+        settings.resume_playback = false;
+        assert_eq!(start(&saved, &settings), (Some(0), None));
+        // Shuffled, it isn't always the same one.
+        saved.modes.shuffle = Some(true);
+        let starts: HashSet<_> = (0..200).map(|_| start(&saved, &settings).0).collect();
+        assert!(starts.len() > 1 && starts.iter().all(|i| i.is_some_and(|i| i < 40)));
+        // One that was stopped has nothing ready.
+        saved.current = None;
+        assert_eq!(start(&saved, &settings), (None, None));
+    }
 }
 
 #[cfg(test)]

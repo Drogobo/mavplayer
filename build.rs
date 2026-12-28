@@ -10,67 +10,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Freedesktop icon names used by the UI (`<name>-symbolic.svg` in Papirus).
-const ICONS: &[&str] = &[
-    "media-playback-start",
-    "media-playback-pause",
-    "media-playback-stop",
-    "media-skip-backward",
-    "media-skip-forward",
-    "media-seek-backward",
-    "media-seek-forward",
-    "audio-volume-high",
-    "audio-volume-medium",
-    "audio-volume-low",
-    "audio-volume-muted",
-    "view-fullscreen",
-    "view-restore",
-    "view-list",
-    "edit-find",
-    "media-playlist-repeat",
-    "media-playlist-repeat-song",
-    "media-playlist-shuffle",
-    "media-playlist-consecutive",
-    "preferences-system",
-    "media-view-subtitles",
-    "window-close",
-    "window-minimize",
-    "window-maximize",
-    "window-restore",
-    "document-open",
-    "playlist",
-    "folder-open",
-    "list-add",
-    "list-remove",
-    "edit-clear-all",
-    "media-optical-dvd",
-    "globe",
-    "dialog-information",
-    "audio-x-generic",
-    "video-x-generic",
-    "go-up",
-    "go-down",
-    "camera-photo",
-    "go-next",
-    "go-previous",
-    "object-select",
-    "pan-down",
-    "pan-end",
-    "pan-start",
-    "media-eject",
-    "open-menu",
-    "view-more",
-    "document-save",
-    "edit-delete",
-    "zoom-in",
-    "zoom-out",
-    "view-refresh",
-    "help-about",
-    "audio-speakers",
-    "document-open-recent",
-    "speedometer",
-    "multimedia-player",
-];
+macro_rules! icons {
+    ($($(#[$doc:meta])* $icon:ident => $name:literal),* $(,)?) => {
+        const ICONS: &[&str] = &[$($name),*];
+    };
+}
+// The icons the interface uses.
+include!("src/icon_table.rs");
 
 const CATEGORIES: &[&str] = &["actions", "status", "devices", "places", "mimetypes", "categories", "emblems", "apps"];
 
@@ -158,10 +104,6 @@ fn main() {
     }
 }
 
-/// FFmpeg's VideoToolbox code uses `@available(...)`, which compiles to calls
-/// into clang's runtime (`__isPlatformVersionAtLeast`). C programs get that
-/// library automatically, but rustc links with `-nodefaultlibs`, so a static
-/// FFmpeg needs it added by hand.
 /// DVD menus call libdvdnav directly (FFmpeg's `dvdvideo` demuxer uses it
 /// too, but only plays titles). Enables `cfg(has_dvdnav)` when it can be
 /// linked: from the static FFmpeg's own link flags, or as a shared library
@@ -198,6 +140,10 @@ fn detect_dvdnav() {
     }
 }
 
+/// FFmpeg's VideoToolbox code uses `@available(...)`, which compiles to calls
+/// into clang's runtime (`__isPlatformVersionAtLeast`). C programs get that
+/// library automatically, but rustc links with `-nodefaultlibs`, so a static
+/// FFmpeg needs it added by hand.
 fn link_clang_runtime_on_macos() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") || env::var_os("CARGO_FEATURE_STATIC_FFMPEG").is_none()
     {
