@@ -1,0 +1,57 @@
+# Builds one macOS package for a release that is already out and adds it there,
+# for when the Build workflow couldn't (GitHub's Macs are often busy or slow).
+# By hand: Actions ▸ Add macOS to a release ▸ Run workflow.
+name: Add macOS to a release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v0.5.0
+        required: true
+      runner:
+        description: Which Mac to build for
+        type: choice
+        options: [macos-26-intel, macos-26]
+        default: macos-26-intel
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 15
+        with: { submodules: true, ref: 'refs/tags/${{ inputs.tag }}' }
+      - name: Install build tools
+        # meson from pip: see build.yml.
+        run: |
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install nasm ninja pkg-config autoconf automake libtool
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install meson
+          mkdir -p "$RUNNER_TEMP/bin" && ln -s "$RUNNER_TEMP/meson/bin/meson" "$RUNNER_TEMP/bin/meson"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build FFmpeg
+        run: scripts/build-ffmpeg.sh
+      - name: Package
+        run: |
+          export PKG_CONFIG_PATH=$PWD/ffmpeg-build/prefix/lib/pkgconfig
+          scripts/package-macos.sh
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/*.dmg --clobber
+          # Both are there: the notes needn't say that one is on its way.
+          if [ "$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".dmg"))] | length')" -ge 2 ]; then
+            gh release view "$TAG" --json body --jq .body | grep -v '^> The macOS download' | cat -s > notes.md
+            gh release edit "$TAG" --notes-file notes.md
+          fi

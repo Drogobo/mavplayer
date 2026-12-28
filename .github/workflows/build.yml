@@ -175,7 +175,15 @@ jobs:
         timeout-minutes: 15   # a stuck fetch otherwise waits for the job limit
         with: { submodules: true }
       - name: Install build tools
-        run: brew install nasm meson ninja pkg-config autoconf automake libtool
+        # meson from pip: Homebrew has no Intel bottles for its dependencies, and
+        # building OpenSSL, CMake and Python takes over an hour.
+        run: |
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install nasm ninja pkg-config autoconf automake libtool
+          python3 -m venv "$RUNNER_TEMP/meson"
+          "$RUNNER_TEMP/meson/bin/pip" install meson
+          mkdir -p "$RUNNER_TEMP/bin" && ln -s "$RUNNER_TEMP/meson/bin/meson" "$RUNNER_TEMP/bin/meson"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Cache FFmpeg
