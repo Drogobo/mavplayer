@@ -47,6 +47,14 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.5.0" date="2026-12-27">
+      <description>
+        <p>Playlists are ordinary .m3u files, and an .m3u anywhere can be opened and edited in place. Each remembers its own repeat, shuffle and loop, says when it has unsaved changes, and is never overwritten by opening a file. Music shows its album art.</p>
+        <p>Preferences are reorganized with one topic per page and each option in one place, and the control bar's buttons are reordered by dragging.</p>
+        <p>The picture stays sharp while the window is resized, opening more media no longer moves or grows the window, and the screen stays awake while a video plays.</p>
+        <p>Fixes for lost settings and playlists with several windows open, exact seeking and frame stepping, untagged HDR video, files with unusual names, and flicker on variable refresh rate displays.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-11-26">
       <description>
         <p>Timeline visualizations: a filmstrip of thumbnails, the audio waveform, colour barcodes and other views of the video along the seek bar, set separately for the window and fullscreen, with a preview above the cursor while hovering.</p>
