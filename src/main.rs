@@ -44,7 +44,7 @@ OPTIONS:
 ";
 
 struct Args {
-    sources: Vec<engine::MediaSource>,
+    media: playlist::Opened,
     fullscreen: bool,
     new_window: bool,
     /// Wait in the system tray without a window.
@@ -56,7 +56,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut args = Args {
-        sources: vec![],
+        media: Default::default(),
         fullscreen: false,
         new_window: false,
         background: false,
@@ -98,13 +98,13 @@ fn parse_args() -> Args {
         }
         if a.contains("://") {
             // Flush pending paths first so command-line order is preserved.
-            args.sources.extend(playlist::expand_paths(&std::mem::take(&mut paths)));
-            args.sources.extend(playlist::sources_for_arg(&a));
+            args.media.extend(playlist::open_paths(&std::mem::take(&mut paths)));
+            args.media.extend(playlist::sources_for_arg(&a));
         } else {
             paths.push(PathBuf::from(a));
         }
     }
-    args.sources.extend(playlist::expand_paths(&paths));
+    args.media.extend(playlist::open_paths(&paths));
     args
 }
 
@@ -177,7 +177,7 @@ fn main() {
         log::set_max_level(log::LevelFilter::Debug);
     }
     // Files on the command line win over --background.
-    let background = (args.background || args.handover) && args.sources.is_empty();
+    let background = (args.background || args.handover) && args.media.sources.is_empty();
     let handover = background && args.handover;
 
     let settings = settings::Settings::load();
@@ -185,9 +185,9 @@ fn main() {
     // MavPlayer waiting in the tray takes any launch, files or not: opening
     // its window is much quicker than starting up.
     let hand_over =
-        !args.sources.is_empty() && !args.new_window && settings.when_running != settings::RunningMode::NewWindow;
-    if !background && instance::forward(settings.when_running, &args.sources, args.fullscreen, !hand_over) {
-        log::debug!("startup: handed {} item(s) to the running MavPlayer", args.sources.len());
+        !args.media.sources.is_empty() && !args.new_window && settings.when_running != settings::RunningMode::NewWindow;
+    if !background && instance::forward(settings.when_running, &args.media, args.fullscreen, !hand_over) {
+        log::debug!("startup: handed {} item(s) to the running MavPlayer", args.media.sources.len());
         return;
     }
     engine::init(verbose);
@@ -229,7 +229,7 @@ fn main() {
     } else {
         // Start opening the first file now: it decodes while GPUI brings up the GPU.
         ui::shell::Start::Window {
-            boot: ui::player::Boot::start(settings, args.sources, primary),
+            boot: ui::player::Boot::start(settings, args.media, primary),
             fullscreen: args.fullscreen,
         }
     };

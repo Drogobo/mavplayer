@@ -31,7 +31,7 @@
 
 use super::player::{Boot, PlayerView};
 use super::tray::{Tray, TrayEvent, TrayState};
-use crate::engine::MediaSource;
+use crate::playlist::Opened;
 use crate::settings::Settings;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -200,12 +200,12 @@ fn open_window(boot: Boot, fullscreen: bool, cx: &mut App) -> bool {
     }
 }
 
-/// Opens the window from the background, playing `sources`.
-fn reopen(sources: Vec<MediaSource>, fullscreen: bool, cx: &mut App) {
+/// Opens the window from the background, playing `media`.
+fn reopen(media: Opened, fullscreen: bool, cx: &mut App) {
     crate::mark_launch();
-    log::debug!("opening the window from the tray with {} item(s)", sources.len());
+    log::debug!("opening the window from the tray with {} item(s)", media.sources.len());
     let primary = cx.global::<Shell>().primary;
-    let boot = Boot::start(Settings::load(), sources, primary);
+    let boot = Boot::start(Settings::load(), media, primary);
     if !open_window(boot, fullscreen, cx) {
         quit(cx);
     }
@@ -224,18 +224,21 @@ fn handle(msg: Incoming, cx: &mut App) {
             Some(w) => {
                 let _ = w.update(cx, |v, window, cx| v.open_remote(req, window, cx));
             }
-            None => reopen(req.sources, req.fullscreen, cx),
+            None => reopen(Opened { sources: req.sources, modes: req.modes }, req.fullscreen, cx),
         },
         Incoming::Urls(urls) => {
-            let sources: Vec<MediaSource> = urls.iter().flat_map(|u| crate::playlist::sources_for_arg(u)).collect();
+            let mut media = Opened::default();
+            for url in &urls {
+                media.extend(crate::playlist::sources_for_arg(url));
+            }
             match open {
                 Some(w) => {
                     let _ = w.update(cx, |v, window, cx| {
                         v.show_window(window, cx);
-                        v.open_sources(sources, window, cx)
+                        v.open_sources(media, window, cx)
                     });
                 }
-                None => reopen(sources, false, cx),
+                None => reopen(media, false, cx),
             }
         }
         Incoming::Tray(TrayEvent::Quit) => {
@@ -247,7 +250,7 @@ fn handle(msg: Incoming, cx: &mut App) {
         // Waiting in the tray without a window: the menu only offers Open
         // (and Quit), so anything else opens the window too.
         Incoming::Tray(TrayEvent::Show | TrayEvent::Activate) | Incoming::Reopen if open.is_none() => {
-            reopen(Vec::new(), false, cx)
+            reopen(Opened::default(), false, cx)
         }
         Incoming::Tray(ev) => {
             if let Some(w) = open {

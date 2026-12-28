@@ -6,6 +6,7 @@ pub(crate) mod session;
 use crate::engine::MediaSource;
 use crate::engine::disc;
 use crate::settings::RepeatMode;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -508,7 +509,7 @@ impl Playlist {
         }
     }
 
-    pub fn save_m3u(&self, path: &Path) -> std::io::Result<()> {
+    pub fn save_m3u(&self, path: &Path, modes: PlayModes) -> std::io::Result<()> {
         let entries: Vec<M3uEntry> = self
             .items
             .iter()
@@ -517,7 +518,7 @@ impl Playlist {
                 M3uEntry { source: it.source.clone(), extinf: Some(format!("#EXTINF:{dur},{}", it.display_title())) }
             })
             .collect();
-        crate::settings::write_atomic(path, m3u_text(&entries, None).as_bytes(), false)
+        crate::settings::write_atomic(path, m3u_text(&entries, modes, None).as_bytes(), false)
     }
 }
 
@@ -531,19 +532,99 @@ pub struct M3uEntry {
 /// A playlist file as read from disk.
 pub struct PlaylistFile {
     pub entries: Vec<M3uEntry>,
+    /// The play modes MavPlayer saved in it.
+    pub modes: PlayModes,
     /// The file isn't UTF-8 and was decoded lossily: writing it back would
     /// mangle its names, so it must stay read-only.
     pub lossy: bool,
 }
 
+/// How a playlist plays. Each is None until chosen for that playlist: the
+/// window's general one counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayModes {
+    pub repeat: Option<RepeatMode>,
+    pub shuffle: Option<bool>,
+    pub loop_file: Option<bool>,
+}
+
+impl PlayModes {
+    /// These, and `other`'s where there is none.
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            repeat: self.repeat.or(other.repeat),
+            shuffle: self.shuffle.or(other.shuffle),
+            loop_file: self.loop_file.or(other.loop_file),
+        }
+    }
+
+    /// `new`, with what was changed here since `old` kept.
+    pub fn rebase(self, old: Self, new: Self) -> Self {
+        fn pick<T: PartialEq>(mine: T, old: T, new: T) -> T {
+            if mine != old { mine } else { new }
+        }
+        Self {
+            repeat: pick(self.repeat, old.repeat, new.repeat),
+            shuffle: pick(self.shuffle, old.shuffle, new.shuffle),
+            loop_file: pick(self.loop_file, old.loop_file, new.loop_file),
+        }
+    }
+
+    /// The lines that keep the modes in an M3U. To other players they are
+    /// comments, which they skip.
+    fn m3u_lines(self) -> String {
+        let on_off = |on| if on { "on" } else { "off" };
+        let repeat = self.repeat.map(|mode| match mode {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        });
+        [(REPEAT_TAG, repeat), (SHUFFLE_TAG, self.shuffle.map(on_off)), (LOOP_FILE_TAG, self.loop_file.map(on_off))]
+            .into_iter()
+            .filter_map(|(tag, value)| Some(format!("{tag}{}\n", value?)))
+            .collect()
+    }
+
+    /// Takes in one line of an M3U, if it is one of these.
+    fn read_line(&mut self, line: &str) {
+        let value = |tag: &str| {
+            let (start, value) = line.split_at_checked(tag.len())?;
+            start.eq_ignore_ascii_case(tag).then(|| value.trim().to_ascii_lowercase())
+        };
+        let on_off = |value: String| match value.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = value(REPEAT_TAG) {
+            self.repeat = match v.as_str() {
+                "off" => Some(RepeatMode::Off),
+                "all" => Some(RepeatMode::All),
+                "one" => Some(RepeatMode::One),
+                _ => None,
+            };
+        } else if let Some(v) = value(SHUFFLE_TAG) {
+            self.shuffle = on_off(v);
+        } else if let Some(v) = value(LOOP_FILE_TAG) {
+            self.loop_file = on_off(v);
+        }
+    }
+}
+
+const REPEAT_TAG: &str = "#MAVPLAYER-REPEAT:";
+const SHUFFLE_TAG: &str = "#MAVPLAYER-SHUFFLE:";
+const LOOP_FILE_TAG: &str = "#MAVPLAYER-LOOP-FILE:";
+
 /// The text of an extended M3U. Files inside `base` (the playlist's own
 /// folder) are written relative to it, so the playlist keeps working when the
 /// folder moves; everything else is absolute.
-pub fn m3u_text(entries: &[M3uEntry], base: Option<&Path>) -> String {
+pub fn m3u_text(entries: &[M3uEntry], modes: PlayModes, base: Option<&Path>) -> String {
     // Titles come from file metadata: a line break in one would start
     // a bogus entry when the playlist is read back.
     let one_line = |t: &str| t.replace(['\r', '\n'], " ");
     let mut s = String::from("#EXTM3U\n");
+    s.push_str(&modes.m3u_lines());
     for e in entries {
         let entry = m3u_entry(&e.source, base);
         if entry.contains(['\r', '\n']) {
@@ -685,11 +766,11 @@ pub fn source_for_arg(arg: &str) -> MediaSource {
 
 /// What an argument or a URL from the desktop stands for. A folder or a
 /// playlist given as `file://…` opens like one given by its path.
-pub fn sources_for_arg(arg: &str) -> Vec<MediaSource> {
+pub fn sources_for_arg(arg: &str) -> Opened {
     match file_uri_path(arg) {
-        Some(p) => expand_paths(&[p]),
-        None if !arg.contains("://") => expand_paths(&[PathBuf::from(arg)]),
-        None => vec![source_for_arg(arg)],
+        Some(p) => open_paths(&[p]),
+        None if !arg.contains("://") => open_paths(&[PathBuf::from(arg)]),
+        None => vec![source_for_arg(arg)].into(),
     }
 }
 
@@ -790,6 +871,7 @@ pub fn read_playlist_file(path: &Path) -> std::io::Result<PlaylistFile> {
         }
     };
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let mut modes = PlayModes::default();
     let entries = if ext == "pls" {
         text.lines()
             .filter_map(|l| l.trim().split_once('='))
@@ -802,23 +884,68 @@ pub fn read_playlist_file(path: &Path) -> std::io::Result<PlaylistFile> {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if line.get(..8).is_some_and(|h| h.eq_ignore_ascii_case("#EXTINF:")) {
                 extinf = Some(line.to_string());
-            } else if !line.starts_with('#') {
+            } else if line.starts_with('#') {
+                modes.read_line(line);
+            } else {
                 entries.push(M3uEntry { source: resolve(line), extinf: extinf.take() });
             }
         }
         entries
     };
-    Ok(PlaylistFile { entries, lossy })
+    Ok(PlaylistFile { entries, modes, lossy })
+}
+
+/// Media to open, and the play modes it came with: a playlist file opened by
+/// itself brings the ones saved in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Opened {
+    pub sources: Vec<MediaSource>,
+    pub modes: PlayModes,
+}
+
+impl From<Vec<MediaSource>> for Opened {
+    fn from(sources: Vec<MediaSource>) -> Self {
+        Self { sources, modes: PlayModes::default() }
+    }
+}
+
+impl Opened {
+    /// Adds more media: together they are no longer one playlist.
+    pub fn extend(&mut self, more: Self) {
+        if self.sources.is_empty() {
+            *self = more;
+        } else if !more.sources.is_empty() {
+            self.sources.extend(more.sources);
+            self.modes = PlayModes::default();
+        }
+    }
+}
+
+/// `expand_paths` for media about to be opened.
+pub fn open_paths(paths: &[PathBuf]) -> Opened {
+    if let [path] = paths
+        && is_playlist_file(path)
+    {
+        let file = read_playlist_file(path).ok();
+        let modes = file.as_ref().map(|f| f.modes).unwrap_or_default();
+        let sources = file.into_iter().flat_map(|f| f.entries).map(|e| e.source).collect();
+        return Opened { sources, modes };
+    }
+    expand_paths(paths).into()
+}
+
+fn is_playlist_file(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    PLAYLIST_EXTS.contains(&ext.as_str()) && !path.is_dir() && !(ext == "m3u8" && is_hls(path))
 }
 
 /// Expands files, folders and playlist files into playable sources.
 pub fn expand_paths(paths: &[PathBuf]) -> Vec<MediaSource> {
     let mut out = Vec::new();
     for p in paths {
-        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if p.is_dir() {
             scan_dir(p, &mut out, 0, &mut HashSet::new());
-        } else if PLAYLIST_EXTS.contains(&ext.as_str()) && !(ext == "m3u8" && is_hls(p)) {
+        } else if is_playlist_file(p) {
             out.extend(parse_playlist_file(p));
         } else {
             out.push(source_for_path(p));
@@ -897,7 +1024,7 @@ mod tests {
         assert_eq!(parse_playlist_file(&list), want);
         // The same playlist as a URL from the desktop.
         #[cfg(unix)]
-        assert_eq!(sources_for_arg(&format!("file://{}", list.display())), want);
+        assert_eq!(sources_for_arg(&format!("file://{}", list.display())).sources, want);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1105,7 +1232,7 @@ mod tests {
         let mut p = pl(&["/m/a.mkv"]);
         p.items[0].title = Some("evil\n/etc/passwd".into());
         let f = std::env::temp_dir().join(format!("mavplayer-test-{}.m3u", std::process::id()));
-        p.save_m3u(&f).unwrap();
+        p.save_m3u(&f, PlayModes::default()).unwrap();
         let back = parse_playlist_file(&f);
         let _ = std::fs::remove_file(&f);
         assert_eq!(back, vec![MediaSource::File("/m/a.mkv".into())]);
@@ -1128,7 +1255,7 @@ mod tests {
             M3uEntry { source: MediaSource::Dvd { path: "/dev/sr0".into(), title: 3, angle: 2 }, extinf: None },
             M3uEntry { source: MediaSource::Dvd { path: "/dev/sr0".into(), title: 1, angle: 1 }, extinf: None },
         ];
-        let text = m3u_text(&entries, Some(&d));
+        let text = m3u_text(&entries, PlayModes::default(), Some(&d));
         assert!(text.contains("\nsub/a.flac\n"), "{text}");
         assert!(text.contains(&format!("\n{}\n", d.join("#hash.mp3").display())), "{text}");
         std::fs::write(&f, &text).unwrap();
@@ -1136,6 +1263,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(!back.lossy);
         assert_eq!(back.entries, entries);
+    }
+
+    #[test]
+    fn play_modes_are_kept_in_the_playlist_file() {
+        let f = std::env::temp_dir().join(format!("mavplayer-modes-{}.m3u", std::process::id()));
+        let p = pl(&["/m/a.mkv", "/m/b.mkv"]);
+        for modes in [
+            PlayModes::default(),
+            PlayModes { repeat: Some(RepeatMode::Off), shuffle: Some(true), loop_file: Some(false) },
+            PlayModes { repeat: Some(RepeatMode::All), shuffle: Some(false), loop_file: None },
+            PlayModes { repeat: Some(RepeatMode::One), shuffle: None, loop_file: Some(true) },
+        ] {
+            p.save_m3u(&f, modes).unwrap();
+            // Every line MavPlayer adds is a comment to other players.
+            let text = std::fs::read_to_string(&f).unwrap();
+            assert_eq!(text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["/m/a.mkv", "/m/b.mkv"]);
+            let one = open_paths(std::slice::from_ref(&f));
+            assert_eq!((one.sources.len(), one.modes), (2, modes));
+            // Opened with something else, it isn't that playlist any more.
+            assert_eq!(open_paths(&[f.clone(), "/m/c.mkv".into()]).modes, PlayModes::default());
+            let mut both = one;
+            both.extend(vec![MediaSource::File("/m/c.mkv".into())].into());
+            assert_eq!((both.sources.len(), both.modes), (3, PlayModes::default()));
+        }
+        let read = |text: &str| {
+            std::fs::write(&f, text).unwrap();
+            let file = read_playlist_file(&f).unwrap();
+            (file.entries.len(), file.modes)
+        };
+        let loose = read("#EXTM3U\n#mavplayer-repeat: ALL\n#mavplayer-shuffle: On\n/m/a.mkv\n");
+        let unknown = read("#EXTM3U\n#MAVPLAYER-REPEAT:sometimes\n#MAVPLAYER-LOOP-FILE:\n#é\n/m/a.mkv\n");
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(loose, (1, PlayModes { repeat: Some(RepeatMode::All), shuffle: Some(true), loop_file: None }));
+        assert_eq!(unknown, (1, PlayModes::default()));
     }
 
     #[test]

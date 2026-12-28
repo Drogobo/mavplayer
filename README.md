@@ -87,10 +87,12 @@ launches: only you turn them on or off.
 - Light and dark themes that follow the system; menus, context menu, keyboard
   shortcuts for everything (searchable and rebindable), drag and drop,
   mouse-wheel volume or seek.
-- Playlists (M3U/PLS load and save), shuffle, repeat, recent files. Opening
-  a file never replaces a playlist you named or linked to an `.m3u`, and one
-  with unsaved changes says so. The playlist works in fullscreen too, starting
-  hidden there unless you choose otherwise.
+- Playlists (M3U/PLS load and save), shuffle, repeat, recent files. Each
+  playlist remembers its repeat, shuffle and loop-file modes, kept in its
+  `.m3u` as comments that other players skip. Opening a file never replaces a
+  playlist you named or linked to an `.m3u`, and one with unsaved changes says
+  so. The playlist works in fullscreen too, starting hidden there unless you
+  choose otherwise.
 - Gapless playback: songs follow each other and loops repeat with no gap, down
   to the sample.
 - Uses your desktop's icon theme on Linux, falling back to built-in

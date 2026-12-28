@@ -1,7 +1,9 @@
 //! The playlist library: named playlists, each an ordinary M3U file. MavPlayer's
 //! own live in `CONFIG/playlists/<id>.m3u`; linked ones are `.m3u` files
 //! anywhere else, read and written where they are. `playlists.json` holds what
-//! M3U can't: names, order, autosave, and the current item and position.
+//! M3U can't: names, order, autosave, and the current item and position. The
+//! play modes (repeat, shuffle, loop file) are in the M3U, as comments only
+//! MavPlayer reads.
 //!
 //! Several windows (and processes) share the library. Every save locks
 //! `playlists.json.lock`, re-reads the index and writes only the playlists this
@@ -9,7 +11,7 @@
 //! `refresh` (on window focus) picks up what other windows saved.
 
 use crate::engine::MediaSource;
-use crate::playlist::{M3uEntry, PLAYLIST_EXTS, is_hls, m3u_text, read_playlist_file};
+use crate::playlist::{M3uEntry, PLAYLIST_EXTS, PlayModes, is_hls, m3u_text, read_playlist_file};
 use crate::settings::{config_dir, write_atomic, write_json};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -32,6 +34,8 @@ pub(crate) struct Snapshot {
     pub sources: Vec<MediaSource>,
     pub current: Option<usize>,
     pub position: Option<f64>,
+    #[serde(default)]
+    pub modes: PlayModes,
 }
 
 impl Snapshot {
@@ -40,8 +44,13 @@ impl Snapshot {
         self.position = self.position.filter(|p| self.current.is_some() && p.is_finite() && *p >= 0.0);
     }
 
+    /// Whether what goes in the playlist's file is the same.
+    fn same_items(&self, other: &Self) -> bool {
+        self.sources == other.sources && self.modes == other.modes
+    }
+
     fn needs_autosave(&self, saved: &Self) -> bool {
-        self.sources != saved.sources
+        !self.same_items(saved)
             || self.current != saved.current
             || match (self.position, saved.position) {
                 (Some(a), Some(b)) => (a - b).abs() >= 5.0,
@@ -195,7 +204,7 @@ impl Store {
             let id = i as u64 + 1;
             let entries: Vec<M3uEntry> =
                 slot.saved.sources.iter().map(|s| M3uEntry { source: s.clone(), extinf: None }).collect();
-            write_atomic(&self.numbered(id), m3u_text(&entries, None).as_bytes(), true)?;
+            write_atomic(&self.numbered(id), m3u_text(&entries, slot.saved.modes, None).as_bytes(), true)?;
             index.playlists.insert(
                 id,
                 Entry {
@@ -305,16 +314,25 @@ impl Slot {
 
     /// Edits not saved yet (autosave off).
     fn unsaved(&self) -> bool {
-        self.draft.as_ref().is_some_and(|d| d.sources != self.saved.sources)
+        self.draft.as_ref().is_some_and(|d| !d.same_items(&self.saved))
+    }
+
+    /// The default playlist and temporary ones are there to be replaced.
+    fn scratch(&self) -> bool {
+        self.temporary() || (self.link.is_none() && self.name == DEFAULT_NAME)
+    }
+
+    fn set_modes(&mut self, modes: PlayModes) {
+        if self.snapshot().modes != modes {
+            self.draft.get_or_insert_with(|| self.saved.clone()).modes = modes;
+        }
     }
 
     /// Whether to tell the user that changes to the items aren't saved.
     /// `edited`: they differ from what was saved, which autosave takes care of
-    /// by itself unless writing fails. The default playlist and temporary ones
-    /// are there to be replaced, so nothing is said about those.
+    /// by itself unless writing fails. Nothing is said about scratch playlists.
     fn warns_unsaved(&self, edited: bool) -> bool {
-        let scratch = self.temporary() || (self.link.is_none() && self.name == DEFAULT_NAME);
-        !scratch && (self.unwritten || self.items_dirty || (!self.autosave && edited))
+        !self.scratch() && (self.unwritten || self.items_dirty || (!self.autosave && edited))
     }
 
     /// The items changed and their file can be written (again) now.
@@ -346,11 +364,13 @@ impl Slot {
         self.unwritten = false;
         self.extinf.clear();
         self.saved.sources.clear();
+        self.saved.modes = PlayModes::default();
         let result = read_playlist_file(path);
         match &result {
             Ok(file) => {
                 self.read_only = file.lossy;
                 self.missing = false;
+                self.saved.modes = file.modes;
                 for e in &file.entries {
                     if let Some(extinf) = &e.extinf {
                         self.extinf.insert(e.source.clone(), extinf.clone());
@@ -381,7 +401,7 @@ impl Slot {
             .map(|s| M3uEntry { source: s.clone(), extinf: self.extinf.get(s).cloned() })
             .collect();
         let base = self.link.as_deref().and_then(Path::parent);
-        write_atomic(&path, m3u_text(&entries, base).as_bytes(), self.link.is_none())?;
+        write_atomic(&path, m3u_text(&entries, self.saved.modes, base).as_bytes(), self.link.is_none())?;
         self.stamp = stamp(&path);
         Ok(())
     }
@@ -409,10 +429,15 @@ impl Slot {
             return false;
         }
         // Unsaved edits stay on top of the new saved version.
-        if self.draft.as_ref().is_some_and(|d| d.sources != before.sources) {
-            return false;
+        if let Some(draft) = &mut self.draft {
+            let modes = draft.modes.rebase(before.modes, self.saved.modes);
+            if draft.sources != before.sources {
+                draft.modes = modes;
+                return false;
+            }
+            self.draft = None;
+            self.set_modes(modes);
         }
-        self.draft = None;
         self.saved.sources != before.sources
     }
 }
@@ -533,9 +558,42 @@ impl Library {
     /// than the last `capture`.
     pub fn unsaved<'a>(&self, index: usize, shown: impl Iterator<Item = Cow<'a, MediaSource>>) -> bool {
         let slot = &self.slots[index];
-        let edited =
-            if index == self.active { !shown.eq(slot.saved.sources.iter().map(Cow::Borrowed)) } else { slot.unsaved() };
+        let edited = if index == self.active {
+            slot.snapshot().modes != slot.saved.modes || !shown.eq(slot.saved.sources.iter().map(Cow::Borrowed))
+        } else {
+            slot.unsaved()
+        };
         slot.warns_unsaved(edited)
+    }
+
+    /// The user chose some play modes; `general` are the window's. True if
+    /// they are also the ones for playlists without their own: scratch
+    /// playlists have what the user last chose.
+    pub fn choose_modes(&mut self, chosen: PlayModes, general: PlayModes) -> bool {
+        // Back to what the saved playlist does anyway: nothing left to save.
+        fn settle<T: Copy + PartialEq>(mode: Option<T>, saved: Option<T>, general: Option<T>) -> Option<T> {
+            if saved.is_none() && mode == general { None } else { mode }
+        }
+        let slot = &mut self.slots[self.active];
+        let scratch = slot.scratch();
+        let mut modes = chosen.or(slot.snapshot().modes);
+        if !scratch {
+            let saved = slot.saved.modes;
+            modes = PlayModes {
+                repeat: settle(modes.repeat, saved.repeat, general.repeat),
+                shuffle: settle(modes.shuffle, saved.shuffle, general.shuffle),
+                loop_file: settle(modes.loop_file, saved.loop_file, general.loop_file),
+            };
+        }
+        slot.set_modes(modes);
+        scratch
+    }
+
+    /// The media just opened came with play modes. They don't override ones
+    /// chosen for the playlist it goes into.
+    pub fn offer_modes(&mut self, modes: PlayModes) {
+        let slot = &mut self.slots[self.active];
+        slot.set_modes(slot.snapshot().modes.or(modes));
     }
 
     pub fn capture(&mut self, mut snapshot: Snapshot, exact: bool, manual: bool) {
@@ -545,7 +603,7 @@ impl Library {
             slot.write_failed = None; // asked for: try now
         }
         if (manual || (slot.autosave && (exact || snapshot.needs_autosave(&slot.saved)))) && slot.saved != snapshot {
-            if slot.saved.sources != snapshot.sources {
+            if !slot.saved.same_items(&snapshot) {
                 if slot.read_only {
                     slot.unwritten = true;
                 } else {
@@ -653,8 +711,11 @@ impl Library {
     /// it or turns on autosave. The first window reuses an empty playlist of
     /// its own instead.
     pub fn start_launch_playlist(&mut self) {
-        let active = &self.slots[self.active];
+        let active = &mut self.slots[self.active];
         if self.owns_layout && active.snapshot().sources.is_empty() && active.link.is_none() {
+            if active.scratch() {
+                active.set_modes(PlayModes::default());
+            }
             return;
         }
         self.push_temporary("Launch playlist");
@@ -663,11 +724,15 @@ impl Library {
     /// Media opened in the window is about to replace the playlist. One the
     /// user made (named, or linked to a file) is left as it is, and a
     /// temporary one takes the media. The default playlist and temporary ones
-    /// are there to be replaced.
+    /// are there to be replaced, along with the play modes that came with
+    /// what they held.
     pub fn make_room(&mut self) {
-        let active = &self.slots[self.active];
-        let empty = active.snapshot().sources.is_empty();
-        if active.link.is_none() && (empty || active.temporary() || active.name == DEFAULT_NAME) {
+        let active = &mut self.slots[self.active];
+        if active.scratch() {
+            active.set_modes(PlayModes::default());
+            return;
+        }
+        if active.link.is_none() && active.snapshot().sources.is_empty() {
             return;
         }
         match self.slots.iter().position(|s| s.temporary() && s.name == OPENED_NAME) {
@@ -889,11 +954,17 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::RepeatMode;
 
     fn snapshot(name: &str, position: f64) -> Snapshot {
         // The window always saves absolute paths.
         let path = Path::new("/m").join(name);
-        Snapshot { sources: vec![MediaSource::File(path)], current: Some(0), position: Some(position) }
+        Snapshot {
+            sources: vec![MediaSource::File(path)],
+            current: Some(0),
+            position: Some(position),
+            modes: PlayModes::default(),
+        }
     }
 
     fn library(name: &str) -> (PathBuf, Library) {
@@ -1010,6 +1081,137 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Nothing on, as in a new window.
+    const GENERAL: PlayModes =
+        PlayModes { repeat: Some(RepeatMode::Off), shuffle: Some(false), loop_file: Some(false) };
+    const NONE: PlayModes = PlayModes { repeat: None, shuffle: None, loop_file: None };
+
+    fn repeat(mode: RepeatMode) -> PlayModes {
+        PlayModes { repeat: Some(mode), ..NONE }
+    }
+
+    fn shuffle(on: bool) -> PlayModes {
+        PlayModes { shuffle: Some(on), ..NONE }
+    }
+
+    fn loop_file(on: bool) -> PlayModes {
+        PlayModes { loop_file: Some(on), ..NONE }
+    }
+
+    /// What the window saves: the modes are the ones the library has.
+    fn save(lib: &mut Library, name: &str, manual: bool) -> Snapshot {
+        let snap = Snapshot { modes: lib.snapshot().modes, ..snapshot(name, 1.0) };
+        lib.capture(snap.clone(), true, manual);
+        lib.flush().unwrap();
+        snap
+    }
+
+    #[test]
+    fn each_playlist_keeps_its_play_modes_in_its_file() {
+        let (dir, mut lib) = library("modes");
+        lib.create("Mix".into());
+        save(&mut lib, "a", false);
+        let file = lib.active_slot().file(&lib.store).unwrap();
+        let text = || std::fs::read_to_string(&file).unwrap();
+        // Nothing is written until a mode is changed.
+        assert_eq!(text(), "#EXTM3U\n/m/a\n");
+        assert!(!lib.choose_modes(repeat(RepeatMode::All), GENERAL), "a named playlist's modes are its own");
+        lib.choose_modes(shuffle(true), GENERAL);
+        lib.choose_modes(loop_file(true), GENERAL);
+        save(&mut lib, "a", false);
+        assert_eq!(text(), "#EXTM3U\n#MAVPLAYER-REPEAT:all\n#MAVPLAYER-SHUFFLE:on\n#MAVPLAYER-LOOP-FILE:on\n/m/a\n");
+        // Turned off again, that is saved too.
+        lib.choose_modes(loop_file(false), GENERAL);
+        save(&mut lib, "a", false);
+        assert!(text().contains("#MAVPLAYER-LOOP-FILE:off\n"));
+        lib.create("Other".into());
+        assert_eq!(lib.snapshot().modes, NONE);
+        save(&mut lib, "b", false);
+        let mut again = Library::load_in(dir.clone(), true);
+        assert_eq!((again.name(), again.snapshot().modes), ("Other", NONE));
+        select(&mut again, "Mix");
+        assert_eq!(again.snapshot().modes, repeat(RepeatMode::All).or(shuffle(true)).or(loop_file(false)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changed_play_modes_are_told_until_saved_or_undone() {
+        let (dir, mut lib) = library("modes-unsaved");
+        lib.create("Mix".into());
+        lib.set_autosave(false);
+        let shown = save(&mut lib, "a", true);
+        for (on, off) in [
+            (loop_file(true), loop_file(false)),
+            (shuffle(true), shuffle(false)),
+            (repeat(RepeatMode::One), repeat(RepeatMode::Off)),
+        ] {
+            // The playlist never had this mode: undone, nothing is left of it.
+            assert!(!unsaved(&lib, &shown));
+            lib.choose_modes(on, GENERAL);
+            assert!(unsaved(&lib, &shown));
+            lib.choose_modes(off, GENERAL);
+            assert!(!unsaved(&lib, &shown));
+            // It has now: the same goes the other way around.
+            lib.choose_modes(on, GENERAL);
+            save(&mut lib, "a", true);
+            assert!(!unsaved(&lib, &shown));
+            lib.choose_modes(off, GENERAL);
+            assert!(unsaved(&lib, &shown));
+            lib.choose_modes(on, GENERAL);
+        }
+        // Also in the list, while another playlist is shown.
+        lib.choose_modes(shuffle(false), GENERAL);
+        let mix = lib.active;
+        lib.switch(0);
+        assert!(lib.unsaved(mix, std::iter::empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_windows_save_keeps_unsaved_play_modes() {
+        let (dir, mut first) = library("modes-windows");
+        first.create("Mix".into());
+        first.set_autosave(false);
+        save(&mut first, "a", true);
+        let mut second = Library::load_in(dir.clone(), true);
+        first.choose_modes(shuffle(true), GENERAL);
+        second.choose_modes(repeat(RepeatMode::All), GENERAL);
+        save(&mut second, "b", true);
+        assert!(first.refresh());
+        assert_eq!(first.snapshot().sources, snapshot("b", 0.0).sources);
+        let both = repeat(RepeatMode::All).or(shuffle(true));
+        assert_eq!(first.snapshot().modes, both);
+        save(&mut first, "b", true);
+        second.refresh();
+        assert_eq!(second.snapshot().modes, both);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opened_media_doesnt_inherit_play_modes() {
+        let (dir, mut lib) = library("modes-opened");
+        // Chosen on the default playlist, a mode counts for opened files too
+        // (the window keeps it as the general one).
+        assert!(lib.choose_modes(repeat(RepeatMode::All), GENERAL));
+        lib.make_room();
+        assert_eq!(lib.snapshot().modes, NONE);
+        // Ones that came with a playlist file go when that is replaced.
+        lib.offer_modes(shuffle(true));
+        assert_eq!(lib.snapshot().modes, shuffle(true));
+        lib.make_room();
+        assert_eq!(lib.snapshot().modes, NONE);
+        // A named playlist's own stay, also while it is empty.
+        lib.create("Mix".into());
+        lib.choose_modes(shuffle(true), GENERAL);
+        lib.make_room();
+        lib.offer_modes(shuffle(false).or(loop_file(true)));
+        assert_eq!((lib.name(), lib.snapshot().modes), ("Mix", shuffle(true).or(loop_file(true))));
+        save(&mut lib, "a", false);
+        lib.make_room();
+        assert_eq!((lib.name(), lib.snapshot().modes), (OPENED_NAME, NONE));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn changes_that_cant_be_written_are_told() {
         let (dir, mut lib) = library("unwritten");
@@ -1038,7 +1240,7 @@ mod tests {
     }
 
     fn files(names: &[&str]) -> Snapshot {
-        Snapshot { sources: names.iter().map(|n| MediaSource::File(n.into())).collect(), current: None, position: None }
+        Snapshot { sources: names.iter().map(|n| MediaSource::File(n.into())).collect(), ..Default::default() }
     }
 
     fn scratch(test: &str) -> PathBuf {

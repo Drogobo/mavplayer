@@ -1689,12 +1689,7 @@ impl PlayerView {
                         Icon::Shuffle,
                         &keymap::hint("Shuffle", &ToggleShuffle),
                         t,
-                        |this, _, _, cx| {
-                            let s = !this.playlist.shuffle();
-                            this.playlist.set_shuffle(s);
-                            this.settings.shuffle = s;
-                            this.osd(if s { "Shuffle: on" } else { "Shuffle: off" }, cx);
-                        },
+                        |this, _, _, cx| this.toggle_shuffle(cx),
                         cx,
                     )
                     .when(self.playlist.shuffle(), |d| d.bg(t.accent_soft))

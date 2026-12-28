@@ -259,11 +259,11 @@ impl PlayerView {
             M::submenu(
                 "Repeat",
                 vec![
-                    M::action("Off", |this, _, _| this.playlist.repeat = RepeatMode::Off)
+                    M::action("Off", |this, _, cx| this.set_repeat(RepeatMode::Off, cx))
                         .selected(rep == RepeatMode::Off),
-                    M::action("Repeat All", |this, _, _| this.playlist.repeat = RepeatMode::All)
+                    M::action("Repeat All", |this, _, cx| this.set_repeat(RepeatMode::All, cx))
                         .selected(rep == RepeatMode::All),
-                    M::action("Repeat Current", |this, _, _| this.playlist.repeat = RepeatMode::One)
+                    M::action("Repeat Current", |this, _, cx| this.set_repeat(RepeatMode::One, cx))
                         .selected(rep == RepeatMode::One),
                 ],
             )

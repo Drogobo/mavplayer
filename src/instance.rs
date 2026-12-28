@@ -13,6 +13,7 @@
 //! a `background_only` request reaches a MavPlayer whose window is open).
 
 use crate::engine::types::MediaSource;
+use crate::playlist::{Opened, PlayModes};
 use crate::settings::RunningMode;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,6 +30,9 @@ const MAX_REQUEST: u64 = 4 << 20;
 pub struct Request {
     pub mode: RunningMode,
     pub sources: Vec<MediaSource>,
+    /// The play modes saved in the playlist file they came from.
+    #[serde(default)]
+    pub modes: PlayModes,
     /// Open the window fullscreen (when it has to be opened).
     #[serde(default)]
     pub fullscreen: bool,
@@ -66,13 +70,14 @@ pub fn release() {
     }
 }
 
-/// Sends `sources` to a running MavPlayer. Returns true once it has them.
+/// Sends `media` to a running MavPlayer. Returns true once it has them.
 /// With `background_only`, only one waiting in the tray accepts.
-pub fn forward(mode: RunningMode, sources: &[MediaSource], fullscreen: bool, background_only: bool) -> bool {
+pub fn forward(mode: RunningMode, media: &Opened, fullscreen: bool, background_only: bool) -> bool {
     let Some(conn) = sys::connect() else { return false };
     let req = Request {
         mode,
-        sources: sources.iter().map(absolute).collect(),
+        sources: media.sources.iter().map(absolute).collect(),
+        modes: media.modes,
         fullscreen,
         background_only,
         token: sys::client_token(),

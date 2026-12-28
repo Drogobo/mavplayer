@@ -378,6 +378,7 @@ pub struct Settings {
     // Remembered state
     pub volume: f64,
     pub muted: bool,
+    // Repeat and shuffle for playlists without their own (`PlayModes`).
     pub repeat: RepeatMode,
     pub shuffle: bool,
     pub window_size: Option<(f32, f32)>,

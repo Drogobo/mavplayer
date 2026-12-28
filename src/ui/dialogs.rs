@@ -1946,7 +1946,7 @@ impl PlayerView {
                     move |this, _, w, cx| {
                         this.close_dialog(w, cx);
                         this.replace_playlist();
-                        let sources = files.iter().map(|f| engine::MediaSource::File(f.clone())).collect();
+                        let sources: Vec<_> = files.iter().map(|f| engine::MediaSource::File(f.clone())).collect();
                         this.open_sources(sources, w, cx);
                     },
                     cx,

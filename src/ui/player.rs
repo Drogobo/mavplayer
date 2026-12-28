@@ -15,7 +15,7 @@ use crate::engine::{
 };
 use crate::icons;
 use crate::playlist::{
-    self, Playlist,
+    self, PlayModes, Playlist,
     session::{Library as PlaylistLibrary, Snapshot as PlaylistSnapshot},
 };
 use crate::settings::{RepeatMode, ResumeStore, Settings};
@@ -251,7 +251,10 @@ pub struct PlayerView {
     pub playlist_hovered: Option<u64>,
     pub playlist_filter_open: bool,
     pub ab_loop: (Option<f64>, Option<f64>),
+    /// The active playlist's, like its repeat mode and shuffle (`apply_modes`).
     pub loop_file: bool,
+    /// For playlists without their own; the other two are in `settings`.
+    general_loop_file: bool,
     /// The playlist item queued in the engine to follow the current one.
     armed: Option<(usize, MediaSource)>,
     pub aspect: Aspect,
@@ -365,7 +368,8 @@ pub struct Boot {
 }
 
 impl Boot {
-    pub fn start(settings: Settings, mut sources: Vec<MediaSource>, primary: bool) -> Self {
+    pub fn start(settings: Settings, media: impl Into<playlist::Opened>, primary: bool) -> Self {
+        let playlist::Opened { mut sources, modes } = media.into();
         icons::set_use_system_theme(settings.icon_theme == crate::settings::IconTheme::System);
         // Icons from the desktop theme are resolved off the UI thread, once per process.
         static ICONS: std::sync::Once = std::sync::Once::new();
@@ -401,6 +405,7 @@ impl Boot {
             (snapshot.current, Some(snapshot.position))
         } else {
             playlist_library.start_launch_playlist();
+            playlist_library.offer_modes(modes);
             (Some(0), None)
         };
         // A whole DVD (title 0) needs its titles probed first; that runs in the view.
@@ -606,8 +611,9 @@ impl PlayerView {
             zoom: 1.0,
             area: video_bounds.clone(),
         });
+        let modes = playlist_library.snapshot().modes;
         let mut v = Self {
-            playlist: Playlist::new(settings.repeat, settings.shuffle),
+            playlist: Playlist::new(modes.repeat.unwrap_or(settings.repeat), modes.shuffle.unwrap_or(settings.shuffle)),
             playlist_library,
             playlist_save_at: Instant::now(),
             show_playlist: settings.show_playlist,
@@ -662,7 +668,8 @@ impl PlayerView {
             playlist_hovered: None,
             playlist_filter_open: false,
             ab_loop: (None, None),
-            loop_file: false,
+            loop_file: modes.loop_file.unwrap_or(false),
+            general_loop_file: false,
             armed: None,
             aspect: Aspect::Auto,
             zoom: 1.0,
@@ -1674,7 +1681,28 @@ impl PlayerView {
                 None
             }
         });
-        PlaylistSnapshot { sources, current, position }
+        PlaylistSnapshot { sources, current, position, modes: previous.modes }
+    }
+
+    /// The play modes for playlists without their own: chosen last outside
+    /// the ones that have them.
+    fn general_modes(&self) -> PlayModes {
+        PlayModes {
+            repeat: Some(self.settings.repeat),
+            shuffle: Some(self.settings.shuffle),
+            loop_file: Some(self.general_loop_file),
+        }
+    }
+
+    /// Repeats, shuffles and loops the way the active playlist was set to.
+    fn apply_modes(&mut self) {
+        let modes = self.playlist_library.snapshot().modes;
+        self.playlist.repeat = modes.repeat.unwrap_or(self.settings.repeat);
+        self.loop_file = modes.loop_file.unwrap_or(self.general_loop_file);
+        let shuffle = modes.shuffle.unwrap_or(self.settings.shuffle);
+        if self.playlist.shuffle() != shuffle {
+            self.playlist.set_shuffle(shuffle);
+        }
     }
 
     fn save_playlist_session(&mut self, exact: bool, manual: bool) {
@@ -1782,6 +1810,7 @@ impl PlayerView {
         self.playlist_hovered = None;
         self.playlist_previews.hover = None;
         self.armed = None;
+        self.apply_modes();
         self.playlist.add(snapshot.sources);
         self.probe_playlist(cx);
         if let Some(index) = snapshot.current {
@@ -1816,9 +1845,10 @@ impl PlayerView {
                     self.playlist_previews.hover = None;
                 }
                 self.probe_playlist(cx);
-                self.update_next();
             }
         }
+        self.apply_modes();
+        self.update_next();
         cx.notify();
     }
 
@@ -1874,8 +1904,6 @@ impl PlayerView {
         self.save_playlist_session(true, false);
         self.settings.volume = self.player.volume();
         self.settings.muted = self.player.muted();
-        self.settings.repeat = self.playlist.repeat;
-        self.settings.shuffle = self.playlist.shuffle();
         self.settings.show_playlist = self.show_playlist;
         self.settings.save();
         self.saved_volume = (self.settings.volume, self.settings.muted);
@@ -2017,7 +2045,8 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub fn open_sources(&mut self, sources: Vec<MediaSource>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_sources(&mut self, media: impl Into<playlist::Opened>, window: &mut Window, cx: &mut Context<Self>) {
+        let playlist::Opened { sources, modes } = media.into();
         if sources.is_empty() {
             self.osd("No playable files found", cx);
             return;
@@ -2025,6 +2054,8 @@ impl PlayerView {
         let append = self.settings.open_mode == crate::settings::OpenMode::Append && !self.playlist.items.is_empty();
         if !append {
             self.replace_playlist();
+            self.playlist_library.offer_modes(modes);
+            self.apply_modes();
         }
         let range = self.playlist.add(sources);
         self.probe_playlist(cx);
@@ -2037,6 +2068,7 @@ impl PlayerView {
         self.save_current_position();
         self.save_playlist_session(true, false);
         self.playlist_library.make_room();
+        self.apply_modes();
         self.playlist.clear();
         self.playlist_selection.clear();
         self.playlist_hovered = None;
@@ -2053,6 +2085,8 @@ impl PlayerView {
             RunningMode::Enqueue => self.enqueue(req.sources, window, cx),
             RunningMode::Replace => {
                 self.replace_playlist();
+                self.playlist_library.offer_modes(req.modes);
+                self.apply_modes();
                 let range = self.playlist.add(req.sources);
                 self.probe_playlist(cx);
                 self.play_index(range.start, window, cx);
@@ -2121,8 +2155,7 @@ impl PlayerView {
         }
         self.next_subs = subs;
         self.remember_dir(paths.first());
-        let sources = playlist::expand_paths(&paths);
-        self.open_sources(sources, window, cx);
+        self.open_sources(playlist::open_paths(&paths), window, cx);
     }
 
     fn probe_playlist(&mut self, cx: &mut Context<Self>) {
@@ -3150,13 +3183,41 @@ impl PlayerView {
         }
     }
 
+    /// Sets play modes of the active playlist (the others stay), saved with it.
+    fn set_modes(&mut self, chosen: PlayModes, cx: &mut Context<Self>) {
+        let general = self.general_modes();
+        if self.playlist_library.choose_modes(chosen, general) {
+            self.settings.repeat = chosen.repeat.unwrap_or(self.settings.repeat);
+            self.settings.shuffle = chosen.shuffle.unwrap_or(self.settings.shuffle);
+            self.general_loop_file = chosen.loop_file.unwrap_or(self.general_loop_file);
+        }
+        self.apply_modes();
+        cx.notify();
+    }
+
+    pub(super) fn set_repeat(&mut self, mode: RepeatMode, cx: &mut Context<Self>) {
+        self.set_modes(PlayModes { repeat: Some(mode), ..Default::default() }, cx);
+    }
+
+    pub(super) fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let on = !self.playlist.shuffle();
+        self.set_modes(PlayModes { shuffle: Some(on), ..Default::default() }, cx);
+        self.osd(if on { "Shuffle: on" } else { "Shuffle: off" }, cx);
+    }
+
+    fn toggle_loop_file(&mut self, cx: &mut Context<Self>) {
+        let on = !self.loop_file;
+        self.set_modes(PlayModes { loop_file: Some(on), ..Default::default() }, cx);
+        self.osd(if on { "Loop file: on" } else { "Loop file: off" }, cx);
+    }
+
     pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
-        self.playlist.repeat = match self.playlist.repeat {
+        let mode = match self.playlist.repeat {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
         };
-        self.settings.repeat = self.playlist.repeat;
+        self.set_repeat(mode, cx);
         let s = match self.playlist.repeat {
             RepeatMode::Off => "Repeat: off",
             RepeatMode::All => "Repeat: all",
@@ -3384,14 +3445,9 @@ impl PlayerView {
                 };
                 this.osd(msg, cx)
             },
-            ToggleLoopFile => |this, _w, cx| { this.loop_file = !this.loop_file; let l = this.loop_file; this.osd(if l { "Loop file: on" } else { "Loop file: off" }, cx) },
+            ToggleLoopFile => |this, _w, cx| this.toggle_loop_file(cx),
             CycleRepeat => |this, _w, cx| this.cycle_repeat(cx),
-            ToggleShuffle => |this, _w, cx| {
-                let s = !this.playlist.shuffle();
-                this.playlist.set_shuffle(s);
-                this.settings.shuffle = s;
-                this.osd(if s { "Shuffle: on" } else { "Shuffle: off" }, cx)
-            },
+            ToggleShuffle => |this, _w, cx| this.toggle_shuffle(cx),
             OpenFile => |this, w, cx| this.prompt_open(false, false, w, cx),
             OpenFolder => |this, w, cx| this.prompt_open(true, false, w, cx),
             OpenUrl => |this, w, cx| this.show_dialog(Dialog::OpenUrl, w, cx),
@@ -3489,9 +3545,12 @@ impl PlayerView {
         let rx = cx.prompt_for_new_path(&dir, Some("playlist.m3u"));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
-                let _ = this.update(cx, |v, cx| match v.playlist.save_m3u(&path) {
-                    Ok(()) => v.osd(format!("Playlist saved: {}", path.display()), cx),
-                    Err(e) => v.osd(format!("Could not save playlist: {e}"), cx),
+                let _ = this.update(cx, |v, cx| {
+                    let modes = v.playlist_library.snapshot().modes.or(v.general_modes());
+                    match v.playlist.save_m3u(&path, modes) {
+                        Ok(()) => v.osd(format!("Playlist saved: {}", path.display()), cx),
+                        Err(e) => v.osd(format!("Could not save playlist: {e}"), cx),
+                    }
                 });
             }
         })

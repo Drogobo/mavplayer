@@ -1586,7 +1586,8 @@ impl PlayerView {
             false,
             |this, _, w, cx| {
                 let recent = std::mem::take(&mut this.settings.recent);
-                this.settings = Settings { recent, ..Default::default() };
+                let (repeat, shuffle) = (this.settings.repeat, this.settings.shuffle);
+                this.settings = Settings { recent, repeat, shuffle, ..Default::default() };
                 this.theme = super::theme::Theme::resolve(this.settings.theme, w);
                 this.apply_settings(cx);
                 // What these pages apply themselves when changed.
