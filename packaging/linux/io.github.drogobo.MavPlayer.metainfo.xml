@@ -47,6 +47,15 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.5.1" date="2026-12-28">
+      <description>
+        <p>Fixes for DVDs: a menu called at a moment the disc doesn't expect no longer ends playback, a finished disc doesn't start again by itself, and switching titles leaves the A-B loop and subtitle delay of the last one behind.</p>
+        <p>Fixes for the playlist: the filter box is readable in the light theme, files with unusual names get their waveform and their own album art, a shuffled playlist opened from the command line plays every item, and a film is no longer named after its audio track.</p>
+        <p>Seeking goes where it should: the arrow keys jump exactly as far as set, also when pressed quickly, and dragging the progress bar shows the picture under the pointer instead of one up to ten seconds away. DVDs no longer land up to half a second late. (The "Exact seeking" option is gone, as seeking is exact now; "Rough jumps" is there for slow computers.)</p>
+        <p>Opening large folders and looking for disc drives no longer freeze the window, outlined subtitles are drawn up to five times faster, pictures in the playlist are there as it scrolls instead of a third of a second later, and cached thumbnails and waveforms aren't gone through again at every start.</p>
+        <p>The window comes back the way it was left, from the system tray and in the next session: its size, its place on the screen (on Wayland if the compositor remembers it, as KWin 6.8 does), maximized or fullscreen. Playlists open where they were left even when their changes aren't saved automatically, and from the beginning if "Resume where you left off" is off.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-28">
       <description>
         <p>Playlists are ordinary .m3u files, and an .m3u anywhere can be opened and edited in place. Each remembers its own repeat, shuffle and loop, says when it has unsaved changes, and is never overwritten by opening a file. Music shows its album art.</p>
