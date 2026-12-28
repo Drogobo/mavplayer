@@ -93,29 +93,35 @@ blade-util = { path = "third_party/blade-util" }
 # woke the CPU all the time, even when idle. See third_party/souvlaki.
 souvlaki = { path = "third_party/souvlaki" }
 
+# `lto = "off"` everywhere: Cargo's default (`false`) still runs thin LTO
+# between a crate's own codegen units, most of the time of a rebuild.
 [profile.dev]
 opt-level = 1
+lto = "off"
+debug = "line-tables-only" # backtraces with line numbers; "full" for a debugger
 
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.release]
-# No cross-crate LTO. `src/mem.rs` is the global allocator, and with
-# cross-crate thin LTO, LLVM copies its `__rust_alloc_zeroed` into other
-# crates' modules; when it then turns a `__rust_alloc` + memset there into a
-# call to that copy, LLVM 23's inliner crashes (SIGSEGV in
-# `LazyCallGraph::removeDeadFunctions`). Whether it does depends on chance:
-# `-C target-cpu=native` (CachyOS's makepkg default) and even the build path
-# set it off. Fat LTO avoids it too, but takes seven minutes to link.
-lto = false
-codegen-units = 4
+# No LTO of any kind. `src/mem.rs` is the global allocator, and thin LTO copies
+# its `__rust_alloc_zeroed` into other modules; when LLVM then turns a
+# `__rust_alloc` + memset there into a call to that copy, LLVM 23's inliner
+# crashes (SIGSEGV in `LazyCallGraph::removeDeadFunctions`). Whether it does
+# depends on chance: `-C target-cpu=native` (CachyOS's makepkg default) and
+# even the build path set it off. `false` isn't enough with several codegen
+# units: it still runs thin LTO between those. Fat LTO avoids the crash too,
+# but takes seven minutes to link.
+lto = "off"
+codegen-units = 1
 strip = "symbols"
 panic = "unwind"
 
-# One codegen unit, so the allocator shim never has a copy in another one
-# either (and MavPlayer's own code is still optimized as a whole).
+# MavPlayer itself is what every rebuild compiles: as a single unit it took
+# 130 s on one core, in 16 it takes 20 s. Dependencies are built once, so they
+# are optimized whole.
 [profile.release.package.mavplayer]
-codegen-units = 1
+codegen-units = 16
 
 # ── Linux packages ──────────────────────────────────────────────────────────
 # `cargo deb` (cargo install cargo-deb) and `cargo generate-rpm`

@@ -76,3 +76,6 @@ no list of types, shows only the first filter's extensions
 `stacksafe` is raised from 0.1 to 1.0.2 or later. 0.1's macro uses
 `proc-macro-error2`, which re-exports a private `extern crate`: Rust warns that
 it will become an error (rust-lang/rust#127909), and no fixed release exists.
+
+`image` is built without its default features `avif` (an encoder, with all of
+rav1e) and `exr`: neither is used, and they added 42 compile steps.
