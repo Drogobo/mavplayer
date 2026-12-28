@@ -150,6 +150,9 @@ pub struct VideoFrame {
     /// aspect it was decoded at (what bitmap subtitles are positioned on,
     /// and what a picture for another window size is resized from).
     pub source: Option<(i32, i32, f64)>,
+    /// Set when filters fitted the picture to the window (tone mapping, GPU
+    /// upscaling): the window size they did it for.
+    pub fitted: Option<(u32, u32)>,
 }
 
 pub struct FrameQueue {

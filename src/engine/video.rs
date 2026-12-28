@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 /// rebuilt for it (rebuilding takes a moment; during a drag it would stall).
 const RESIZE_SETTLE: Duration = Duration::from_millis(300);
 
+/// How often other filters are rebuilt while the window size changes. (Most
+/// videos have none, and only the presenter resizes: see `room_for`.)
+const RESIZE_STEP: Duration = Duration::from_millis(100);
+
 #[derive(Clone)]
 pub struct StreamInfo {
     pub width: i32,
@@ -100,6 +104,8 @@ fn tag_hdr(f: &mut Frame) {
 struct Chain {
     desc: String,
     upscale: Option<Plan>,
+    /// Whether anything in it fits the picture to the window.
+    fits: bool,
 }
 
 /// The libavfilter chain for the current settings. `upscale` is false when
@@ -114,6 +120,7 @@ fn build_chain(
     upscale: bool,
 ) -> Chain {
     let mut f: Vec<String> = Vec::new();
+    let mut fits = false;
     // The picture's size and pixel aspect as it leaves each filter, for
     // fitting the upscaled picture to the window.
     let (mut w, mut h) = (frame.width(), frame.height());
@@ -146,6 +153,7 @@ fn build_chain(
             };
             f.push(format!("zscale=w={dw}:h={dh}:f={filter},setsar=1"));
             (w, h, sar) = (dw as i32, dh as i32, 1.0);
+            fits = true;
         }
         f.push(
             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
@@ -203,8 +211,9 @@ fn build_chain(
     let upscale = if upscale { upscale::plan(cfg, w, h, sar, target) } else { None };
     if let Some(p) = &upscale {
         f.push(p.desc.clone());
+        fits = true;
     }
-    Chain { desc: f.join(","), upscale }
+    Chain { desc: f.join(","), upscale, fits }
 }
 
 /// Clockwise rotation of the picture, in degrees: the container's and the
@@ -236,14 +245,20 @@ fn deinterlacing(cfg: &EngineConfig, interlaced: bool) -> bool {
 /// change what "display size" means, and GPU upscaling enlarges the
 /// original. The rest of the chain (flips, colour adjustments, denoise,
 /// sharpen) then works on the smaller picture. Never enlarges.
+///
+/// `upscale` is the window's size if GPU upscaling may enlarge to it. `room`
+/// is what the picture is made to fit: the window when filters follow.
+/// Otherwise the whole screen, and the presenter fits it to the window as it
+/// shows it. Pictures resized for the window here would be blown up when it
+/// grows: those in the queue already, and the paused one.
 fn gpu_resize(
     adj: &VideoAdjust,
     cfg: &EngineConfig,
     info: &StreamInfo,
     frame: &Frame,
     interlaced: bool,
-    target: (u32, u32),
-    upscale: bool,
+    room: (u32, u32),
+    upscale: Option<(u32, u32)>,
 ) -> Option<GpuResize> {
     if deinterlacing(cfg, interlaced)
         || (cfg.tone_map_hdr && is_hdr(frame))
@@ -253,10 +268,10 @@ fn gpu_resize(
         return None;
     }
     let (w, h, sar) = (frame.width(), frame.height(), frame_sar(frame, info));
-    if upscale && upscale::plan(cfg, w, h, sar, target).is_some() {
+    if upscale.is_some_and(|window| upscale::plan(cfg, w, h, sar, window).is_some()) {
         return None;
     }
-    let (dw, dh) = super::present::gpu_size(w, h, sar, target);
+    let (dw, dh) = super::present::gpu_size(w, h, sar, room);
     // As decoded, in a format swscale converts fast, for a presenter that
     // can't convert on the GPU: just download it.
     if (dw, dh) == (w, h)
@@ -296,6 +311,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
     // settle (see RESIZE_SETTLE).
     let mut target = ctx.controls.target_size();
     let mut pending_target = (target, Instant::now());
+    let mut retargeted = Instant::now();
     // GPU upscaling that failed to start; not retried until settings change.
     let mut broken_upscale: Option<upscale::ShaderSetKey> = None;
     // Filters that failed on this video, not tried again until the settings
@@ -311,7 +327,8 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
     // The serial `target` was last chosen for: after a seek, the size the
     // window has now is taken at once (a paused picture is redone that way).
     let mut target_serial = -1;
-    let mut to_gpu = ToGpu { up: GpuUpload::new(), allowed: false, target, quality: cfg.scale_quality, active: false };
+    let mut to_gpu =
+        ToGpu { up: GpuUpload::new(), allowed: false, target, room: target, quality: cfg.scale_quality, active: false };
 
     while ctx.alive() && !stop.load(Ordering::Acquire) {
         match dec.decode(&mut frame) {
@@ -331,8 +348,15 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
                         }
                         let sar = frame_sar(&filtered, &info);
                         let dur = frame_duration(&filtered, otb, frame_dur);
-                        let vf =
-                            VideoFrame { frame: filtered.take(), pts: p, duration: dur, serial: k.serial, sar, source };
+                        let vf = VideoFrame {
+                            frame: filtered.take(),
+                            pts: p,
+                            duration: dur,
+                            serial: k.serial,
+                            sar,
+                            source,
+                            fitted: None,
+                        };
                         if !push(&ctx, &dec, &mut to_gpu, vf) {
                             break;
                         }
@@ -421,16 +445,32 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
         if t != pending_target.0 {
             pending_target = (t, Instant::now());
         }
-        // A graph (or the GPU resize) is rebuilt for a new size only once the
-        // window has stopped changing size; meanwhile the presenter scales.
-        // (Cover art is decoded again only once it has: see `redo_cover`.)
-        let rebuilds = (graph.is_some() || source.is_some() || to_gpu.active) && !info.attached_pic;
-        if t != target && (!rebuilds || pending_target.1.elapsed() >= RESIZE_SETTLE || serial != target_serial) {
-            target = t;
-        }
-        target_serial = serial;
         let try_upscale = ctx.controls.target_known.load(Ordering::Relaxed)
             && broken_upscale.as_ref().is_none_or(|k| *k != upscale::ShaderSetKey::of(&cfg));
+        if t != target {
+            // A GPU upscaling graph is rebuilt (or started) for a new size
+            // only once the window has stopped changing size, other filters
+            // every now and then; meanwhile the presenter scales. (Cover art
+            // is decoded again only once it has: see `redo_cover`.)
+            let playing = (graph.is_some() || source.is_some() || to_gpu.active) && !info.attached_pic;
+            let upscaling = || {
+                graph.as_ref().is_some_and(|(k, _)| k.chain.upscale.is_some())
+                    || (try_upscale
+                        && upscale::plan(&cfg, frame.width(), frame.height(), frame_sar(&frame, &info), t).is_some())
+            };
+            let now = !playing
+                || serial != target_serial
+                || if upscaling() {
+                    pending_target.1.elapsed() >= RESIZE_SETTLE
+                } else {
+                    graph.is_none() || retargeted.elapsed() >= RESIZE_STEP
+                };
+            if now {
+                target = t;
+                retargeted = Instant::now();
+            }
+        }
+        target_serial = serial;
 
         // A screenshot of a picture that was resized on the GPU: save this
         // one, as decoded (downloaded whole), instead.
@@ -444,11 +484,16 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
                 _ => ctx.emit(PlayerEvent::Warning("Screenshot failed".into())),
             }
         }
+        // With no filters to run, pictures keep room for any window size and
+        // the presenter fits them (on the GPU: swscale would pay for every
+        // extra pixel).
+        let plain = build_chain(&adj, &cfg, &info, &frame, saw_interlaced, target, try_upscale).desc.is_empty();
+        let room = if plain && super::present::gpu_convert_ok() { ctx.controls.room_for(target) } else { target };
         let mut on_gpu = false;
         if dec.is_hw(&frame) {
             let decoded = (frame.width(), frame.height(), frame_sar(&frame, &info));
             let resize = if ctx.controls.target_known.load(Ordering::Relaxed) && dec.can_resize(&frame) {
-                gpu_resize(&adj, &cfg, &info, &frame, saw_interlaced, target, try_upscale)
+                gpu_resize(&adj, &cfg, &info, &frame, saw_interlaced, room, try_upscale.then_some(target))
             } else {
                 None
             };
@@ -464,10 +509,11 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
             && ctx.controls.target_known.load(Ordering::Relaxed)
             && super::present::gpu_convert_ok();
         to_gpu.target = target;
+        to_gpu.room = ctx.controls.room_for(target);
         to_gpu.quality = cfg.scale_quality;
-        // A window-sized picture with no filters left to run waits in the
-        // queue on the GPU, and the presenter converts it there as it
-        // downloads it. Anything else is downloaded now.
+        // A picture with no filters left to run waits in the queue on the
+        // GPU, and the presenter fits it to the window and converts it there
+        // as it downloads it. Anything else is downloaded now.
         if on_gpu {
             if source.is_some() && chain.desc.is_empty() && super::present::gpu_convert_ok() {
                 dec.release_downloads();
@@ -481,7 +527,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
             graph = None;
             let sar = frame_sar(&frame, &info);
             let dur = frame_duration(&frame, tb, frame_dur);
-            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source };
+            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source, fitted: None };
             if !push(&ctx, &dec, &mut to_gpu, vf) {
                 continue;
             }
@@ -525,7 +571,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
         let Some((k, g)) = graph.as_mut() else {
             let sar = frame_sar(&frame, &info);
             let dur = frame_duration(&frame, tb, frame_dur);
-            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source };
+            let vf = VideoFrame { frame: frame.take(), pts, duration: dur, serial, sar, source, fitted: None };
             push(&ctx, &dec, &mut to_gpu, vf);
             continue;
         };
@@ -562,6 +608,7 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
                 serial,
                 sar,
                 source,
+                fitted: k.chain.fits.then_some(target),
             };
             if !push(&ctx, &dec, &mut to_gpu, vf) {
                 break;
@@ -576,9 +623,11 @@ pub fn run_decoder(ctx: Arc<SessionCtx>, mut dec: Decoder, info: StreamInfo, sto
 struct ToGpu {
     up: GpuUpload,
     /// Set for each decoded picture: whether this may be done (no shader
-    /// upscaling, the window size known), the size and the scaling filter.
+    /// upscaling, the window size known), the window's size, the size to
+    /// keep room for (see [`gpu_resize`]) and the scaling filter.
     allowed: bool,
     target: (u32, u32),
+    room: (u32, u32),
     quality: ScaleQuality,
     /// The last picture went to the GPU.
     active: bool,
@@ -591,9 +640,11 @@ impl ToGpu {
             return;
         }
         let (w, h, sar) = (vf.frame.width(), vf.frame.height(), vf.sar);
-        let (dw, dh) = super::present::gpu_size(w, h, sar, self.target);
-        let resize = GpuResize { w: dw, h: dh, quality: self.quality };
-        if GpuUpload::worth_it(&vf.frame, resize) && self.up.run(&mut vf.frame, resize) {
+        let fit = |size| {
+            let (w, h) = super::present::gpu_size(w, h, sar, size);
+            GpuResize { w, h, quality: self.quality }
+        };
+        if GpuUpload::worth_it(&vf.frame, fit(self.target)) && self.up.run(&mut vf.frame, fit(self.room)) {
             vf.source = Some((w, h, sar));
             vf.sar = 1.0;
             self.active = true;

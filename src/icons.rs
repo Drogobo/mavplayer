@@ -444,3 +444,15 @@ impl AssetSource for Assets {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_is_bundled() {
+        let missing: Vec<_> =
+            ALL.iter().map(|i| i.freedesktop_name()).filter(|n| !BUNDLED_ICONS.iter().any(|(b, _)| b == n)).collect();
+        assert!(missing.is_empty(), "add to ICONS in build.rs: {missing:?}");
+    }
+}

@@ -516,7 +516,6 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .rounded(px(5.))
-                    .cursor_pointer()
                     .when(open_idx == Some(i), |d| d.bg(t.pressed))
                     .hover(|s| s.bg(t.hover))
                     .child(canvas(move |b, _, _| b1.set(b), |_, _, _, _| {}).absolute().size_full())
@@ -563,6 +562,13 @@ impl PlayerView {
         let zoom = self.zoom;
         let bcell = self.video_bounds.clone();
         let set_target = self.player.target_size_setter();
+        if let Some(display) = window.display(cx).or_else(|| cx.primary_display()) {
+            // Wayland's outputs are measured in whole scale steps.
+            let scale = window.scale_factor();
+            let scale = if cfg!(target_os = "linux") { scale.ceil() } else { scale };
+            let s = display.bounds().size;
+            self.player.set_display_size((f32::from(s.width) * scale) as u32, (f32::from(s.height) * scale) as u32);
+        }
 
         // Subtitles at the current position.
         let pos = self.player.position() - self.sub_delay;
@@ -1891,6 +1897,7 @@ impl PlayerView {
         let count = filtered.len();
         let total: f64 = self.playlist.items.iter().filter_map(|i| i.duration).sum();
         let selected_count = self.playlist_selection.ids(&self.playlist.items).len();
+        let unsaved = self.playlist_unsaved(self.playlist_library.active);
         let switch_bounds = Rc::new(Cell::new(Bounds::default()));
         let measured_switch = switch_bounds.clone();
         let header = div()
@@ -1922,10 +1929,12 @@ impl PlayerView {
                             .flex_col()
                             .child(
                                 div()
+                                    .flex()
                                     .text_size(px(13.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(self.playlist_library.name().to_owned()),
+                                    .child(div().min_w_0().truncate().child(self.playlist_library.name().to_owned()))
+                                    // Outside the name, so a long one doesn't cut it off.
+                                    .when(unsaved, |d| d.child(div().flex_none().child("*"))),
                             )
                             .child(div().text_size(px(11.)).text_color(t.text_dim).truncate().child(format!(
                                 "{total_count} item{}{}{}",
@@ -2254,7 +2263,6 @@ impl PlayerView {
                             .items_center()
                             .gap_2()
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .when(is_cur, |d| d.bg(t.accent_soft))
                             .when(selected && !is_cur, |d| d.bg(t.pressed))
                             .hover(|s| s.bg(t.hover))
@@ -2541,7 +2549,8 @@ impl PlayerView {
             }
             this.update_playlist_drop(ev.bounds, ev.event.position, cx);
         }))
-        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PlaylistDrag>, _, cx| {
+        .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<PlaylistDrag>, window, cx| {
+            cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
             if this.playlist_filter_open
                 && this.inputs.get("playlist_filter").is_some_and(|input| !input.read(cx).text().trim().is_empty())
             {
@@ -2673,6 +2682,7 @@ impl PlayerView {
                         }),
                     ),
             )
+            .when(unsaved, |d| d.child(self.playlist_unsaved_bar(cx)))
             .child(
                 div()
                     .id("playlist-resize")
@@ -2717,6 +2727,54 @@ impl PlayerView {
             .into_any_element()
     }
 
+    /// Under the playlist while it has changes that aren't saved.
+    fn playlist_unsaved_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let slot = self.playlist_library.active_slot();
+        let (text, can_save) = if slot.missing {
+            ("Changes not saved: the file is missing", false)
+        } else if slot.read_only {
+            ("Changes not saved: the file can't be written", false)
+        } else {
+            ("Some changes not saved", self.playlist_library.writable)
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .min_h(px(40.))
+            .py_1()
+            .border_t_1()
+            .border_color(t.chrome_border)
+            .bg(t.accent_soft)
+            .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.accent).child(text))
+            .when(can_save, |d| {
+                d.child(
+                    self.text_button(
+                        "playlist-save-changes",
+                        "Save",
+                        false,
+                        |this, _, _, cx| {
+                            this.save_playlist_workspace(cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                    .flex_none()
+                    .h(px(26.)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The playlist's name in menus, with an asterisk for unsaved changes.
+    fn playlist_menu_label(&self, index: usize) -> String {
+        let label = self.playlist_library.slots[index].label();
+        if self.playlist_unsaved(index) { label + "*" } else { label }
+    }
+
     /// Works out where a drag over the playlist would insert (between rows,
     /// nearest gap to the pointer).
     fn update_playlist_drop(&mut self, bounds: Bounds<Pixels>, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -2739,9 +2797,11 @@ impl PlayerView {
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.open)
-            .map(|(index, slot)| {
-                M::action(slot.label(), move |this, w, cx| this.switch_playlist_workspace(index, w, cx))
-                    .selected(index == self.playlist_library.active)
+            .map(|(index, _)| {
+                M::action(self.playlist_menu_label(index), move |this, w, cx| {
+                    this.switch_playlist_workspace(index, w, cx)
+                })
+                .selected(index == self.playlist_library.active)
             })
             .collect()
     }
@@ -2757,8 +2817,10 @@ impl PlayerView {
             .iter()
             .enumerate()
             .filter(|(_, slot)| !slot.open)
-            .map(|(index, slot)| {
-                M::action(slot.label(), move |this, w, cx| this.switch_playlist_workspace(index, w, cx))
+            .map(|(index, _)| {
+                M::action(self.playlist_menu_label(index), move |this, w, cx| {
+                    this.switch_playlist_workspace(index, w, cx)
+                })
             })
             .collect();
         let linked = self.playlist_library.active_slot().link.is_some();

@@ -653,19 +653,84 @@ struct Prepared {
     image: PresentedFrame,
 }
 
+/// The window size pictures are made for, which follows the window's in steps
+/// while that is changing. Each new size costs about 20 ms (`scale_cuda`
+/// graphs can't change size), too much for every step of a drag, so meanwhile
+/// pictures are a bit larger than needed and the GPU fits them as it draws.
+struct FitSize {
+    /// The window size last seen, and since when.
+    seen: (u32, u32),
+    since: std::time::Instant,
+    size: (u32, u32),
+}
+
+/// How long the window keeps its size before pictures are made exactly for it.
+const FIT_SETTLE: Duration = Duration::from_millis(150);
+
+impl FitSize {
+    fn new(target: (u32, u32)) -> Self {
+        Self { seen: target, since: std::time::Instant::now(), size: target }
+    }
+
+    /// The size to use for a window of `target` now, on a screen (or window)
+    /// of `room`.
+    fn get(&mut self, target: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+        let settled = self.since.elapsed() >= FIT_SETTLE;
+        if target != self.seen {
+            self.seen = target;
+            self.since = std::time::Instant::now();
+            self.size = Self::step(self.size, target, room, settled);
+        } else if settled {
+            self.size = target;
+        }
+        self.size
+    }
+
+    /// The size after a change to `target`: `size` as long as it does.
+    /// `first`: the window was at rest, so this may be all there is to it
+    /// (maximizing), and not the start of a drag.
+    fn step(size: (u32, u32), target: (u32, u32), room: (u32, u32), first: bool) -> (u32, u32) {
+        let does = |have: u32, want: u32| have >= want && have as u64 * 4 <= want as u64 * 5;
+        if does(size.0, target.0) && does(size.1, target.1) {
+            size
+        } else if first {
+            target
+        } else {
+            let spare = |want: u32, room: u32| (want + want / 7).min(room.max(want));
+            (spare(target.0, room.0), spare(target.1, room.1))
+        }
+    }
+}
+
 /// Output size request, scaling filters (downscaling, and the one enlarging
 /// is done with here, if any) a picture was converted with, and whether the
 /// window was out of sight (nothing converted at all).
 type Look = ((u32, u32), (ScaleQuality, Option<ScaleQuality>), bool);
 
-fn current_look(ctx: &SessionCtx) -> Look {
+fn current_look(ctx: &SessionCtx, fit: &mut FitSize) -> Look {
+    let target = ctx.controls.target_size();
     let hidden = ctx.controls.video_hidden.load(Ordering::Relaxed);
     let cfg = ctx.controls.config.lock();
-    (ctx.controls.target_size(), (cfg.scale_quality, cfg.upscaler.presenter_filter()), hidden)
+    let size = fit.get(target, ctx.controls.room_for(target));
+    (size, (cfg.scale_quality, cfg.upscaler.presenter_filter()), hidden)
 }
 
-/// How often a paused picture is redrawn while the window is being resized.
-const RESHOW_INTERVAL: Duration = Duration::from_millis(50);
+/// Time left until the next picture that makes it worth redoing the one on
+/// screen for a window that grew.
+const RESHOW_MARGIN: f64 = 0.008;
+
+/// Shows the picture on screen again, made for `look`.
+fn reshow(ctx: &SessionCtx, conv: &mut Converter, look: Look, serial: i32, stats: &mut Stats) {
+    let last = ctx.last_frame.lock().as_ref().and_then(|l| l.frame.clone_ref().map(|f| (f, l.sar, l.source)));
+    let Some((frame, sar, source)) = last else { return };
+    let vf = VideoFrame { frame, pts: 0.0, duration: 0.0, serial, sar, source, fitted: None };
+    if let Some(image) = prepare(ctx, conv, &vf, look, stats)
+        && ctx.is_current()
+    {
+        *ctx.shared.frame_slot.lock() = Some(image);
+        ctx.wake();
+    }
+}
 
 /// How long a paused window must keep its new size before a picture resized
 /// on the GPU for the old size is decoded again for it.
@@ -678,9 +743,9 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
     let mut prepared: Option<Prepared> = None;
     let mut dropped: u64 = 0;
     let mut stats = Stats::new();
-    // The look of the picture on screen, and when it was last redone.
+    // The look of the picture on screen.
     let mut shown_look: Option<Look> = None;
-    let mut reshown = std::time::Instant::now();
+    let mut fit = FitSize::new(ctx.controls.target_size());
     // The look last seen while paused and since when, and the look a paused
     // picture was last decoded again for.
     let mut paused_look: (Option<Look>, std::time::Instant) = (None, std::time::Instant::now());
@@ -706,7 +771,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             // Cover art on screen for another window size or other scaling:
             // once that settles, have it decoded (and upscaled) again.
             if ctx.cover_art.load(Ordering::Acquire) && !ctx.is_standby() && shown_look.is_some() {
-                let look = current_look(&ctx);
+                let look = current_look(&ctx, &mut fit);
                 if cover_look.0 != Some(look) {
                     cover_look = (Some(look), std::time::Instant::now());
                 }
@@ -732,7 +797,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
 
         // Preloaded next item: have the first picture ready for the switch.
         if ctx.is_standby() {
-            ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
+            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
             std::thread::sleep(Duration::from_millis(5));
             frame_timer = now();
             continue;
@@ -747,21 +812,10 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
         if hold && !step && !show_one {
             // The window was resized (or the scaling changed) while paused:
             // redo the picture on screen rather than leave it stretched.
-            let look = current_look(&ctx);
-            if shown_look.is_some_and(|l| l != look) && !look.2 && reshown.elapsed() >= RESHOW_INTERVAL {
-                reshown = std::time::Instant::now();
+            let look = current_look(&ctx, &mut fit);
+            if shown_look.is_some_and(|l| l != look) && !look.2 {
                 shown_look = Some(look);
-                let last =
-                    ctx.last_frame.lock().as_ref().and_then(|l| l.frame.clone_ref().map(|f| (f, l.sar, l.source)));
-                if let Some((frame, sar, source)) = last {
-                    let vf = VideoFrame { frame, pts: 0.0, duration: 0.0, serial, sar, source };
-                    if let Some(image) = prepare(&ctx, &mut conv, &vf, &mut stats)
-                        && ctx.is_current()
-                    {
-                        *ctx.shared.frame_slot.lock() = Some(image);
-                        ctx.wake();
-                    }
-                }
+                reshow(&ctx, &mut conv, look, serial, &mut stats);
             }
             // The picture was resized on the GPU for the old window size:
             // what's on screen now is that one rescaled. Once the window
@@ -787,7 +841,7 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
                 });
             }
             // Keep the next picture converted so un-pausing is instant.
-            ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
+            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
             if paused {
                 // Unpausing, stepping and seeking all kick the queue.
                 ctx.frames.idle(Duration::from_millis(50), || {
@@ -820,7 +874,17 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
         let delay = if instant { 0.0 } else { target_delay(&ctx, last_duration) };
         let t = now();
         if !instant && t < frame_timer + delay {
-            ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
+            // The window outgrew the picture on screen (maximized, say):
+            // don't leave it blown up until the next one is due.
+            let look = current_look(&ctx, &mut fit);
+            if shown_look.is_some_and(|l| look.0.0 > l.0.0 || look.0.1 > l.0.1)
+                && !look.2
+                && frame_timer + delay - t > RESHOW_MARGIN
+            {
+                shown_look = Some(look);
+                reshow(&ctx, &mut conv, look, serial, &mut stats);
+            }
+            ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
             let wait = (frame_timer + delay - now()).clamp(0.0, 0.01);
             if wait > 0.0005 {
                 std::thread::sleep(Duration::from_secs_f64(wait));
@@ -856,14 +920,14 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             }
         }
 
-        ensure_prepared(&ctx, &mut conv, &mut prepared, serial, &mut stats);
+        ensure_prepared(&ctx, &mut conv, &mut fit, &mut prepared, serial, &mut stats);
         let Some(vf) = ctx.frames.pop() else { continue };
-        let look = current_look(&ctx);
+        let look = current_look(&ctx, &mut fit);
         let image = match prepared.take() {
             // Out of sight: keep time, skip the conversion.
             _ if look.2 => None,
             Some(p) if p.serial == vf.serial && p.pts.to_bits() == vf.pts.to_bits() && p.look == look => Some(p.image),
-            _ => prepare(&ctx, &mut conv, &vf, &mut stats),
+            _ => prepare(&ctx, &mut conv, &vf, look, &mut stats),
         };
         if vf.pts.is_finite() {
             ctx.vclk.set(vf.pts, vf.serial);
@@ -883,7 +947,8 @@ pub fn run(ctx: Arc<SessionCtx>, stop: Arc<AtomicBool>) {
             {
                 *ctx.shared.frame_slot.lock() = Some(image);
             }
-            *ctx.last_frame.lock() = Some(LastFrame { frame: vf.frame, sar: vf.sar, source: vf.source });
+            *ctx.last_frame.lock() =
+                Some(LastFrame { frame: vf.frame, sar: vf.sar, source: vf.source, fitted: vf.fitted });
             if ctx.seeking.swap(false, Ordering::AcqRel) {
                 ctx.update_state(|st| st.seeking = false);
             }
@@ -934,6 +999,7 @@ fn let_go_of_gpu(ctx: &SessionCtx) {
 fn ensure_prepared(
     ctx: &SessionCtx,
     conv: &mut Converter,
+    fit: &mut FitSize,
     prepared: &mut Option<Prepared>,
     serial: i32,
     stats: &mut Stats,
@@ -943,7 +1009,7 @@ fn ensure_prepared(
     if s != serial {
         return;
     }
-    let look = current_look(ctx);
+    let look = current_look(ctx, fit);
     if look.2 {
         return;
     }
@@ -955,28 +1021,29 @@ fn ensure_prepared(
         .frames
         .with_front(|a, _| a.and_then(|a| a.frame.clone_ref().map(|f| (f, a.sar, a.pts, a.serial, a.source))));
     if let Some((f, sar, pts, serial, source)) = fr {
-        let vf = VideoFrame { frame: f, pts, duration: 0.0, serial, sar, source };
-        if let Some(image) = prepare(ctx, conv, &vf, stats) {
+        let vf = VideoFrame { frame: f, pts, duration: 0.0, serial, sar, source, fitted: None };
+        if let Some(image) = prepare(ctx, conv, &vf, look, stats) {
             *prepared = Some(Prepared { serial, pts, look, image });
         }
     }
 }
 
-fn prepare(ctx: &SessionCtx, conv: &mut Converter, vf: &VideoFrame, stats: &mut Stats) -> Option<PresentedFrame> {
+fn prepare(
+    ctx: &SessionCtx,
+    conv: &mut Converter,
+    vf: &VideoFrame,
+    look: Look,
+    stats: &mut Stats,
+) -> Option<PresentedFrame> {
     let (w, h) = (vf.frame.width(), vf.frame.height());
     if w <= 0 || h <= 0 {
         return None;
     }
-    let target = ctx.controls.target_size();
-    let (quality, upscaler) = {
-        let c = ctx.controls.config.lock();
-        (c.scale_quality, c.upscaler)
-    };
+    let (target, (quality, up), _) = look;
     // The GPU enlarges with bilinear filtering when it draws the picture,
     // which would blur away nearest neighbour's hard edges and is softer
     // than bicubic: those enlarge here instead. (Shader upscalers already
     // made the picture display-sized.)
-    let up = upscaler.presenter_filter();
     let (dw, dh) = output_size(w, h, vf.sar, target, up.is_some());
     let enlarging = dw > w as u32 || dh > h as u32;
     let quality = match up {
@@ -1027,13 +1094,20 @@ pub struct LastFrame {
     pub sar: f64,
     /// See [`VideoFrame::source`].
     pub source: Option<(i32, i32, f64)>,
+    /// See [`VideoFrame::fitted`].
+    pub fitted: Option<(u32, u32)>,
 }
 
 impl LastFrame {
-    /// Whether this was resized on the GPU and a window of `target` would
-    /// get a different size: it has to be decoded again for that.
+    /// Whether this has to be decoded again for a window of `target`: filters
+    /// fitted it to another size, or it was resized on the GPU to less than
+    /// the window shows.
     fn stale_for(&self, target: (u32, u32)) -> bool {
-        self.source.is_some_and(|(w, h, sar)| gpu_size(w, h, sar, target) != (self.frame.width(), self.frame.height()))
+        self.fitted.is_some_and(|size| size != target)
+            || self.source.is_some_and(|(w, h, sar)| {
+                let (w, h) = gpu_size(w, h, sar, target);
+                w > self.frame.width() || h > self.frame.height()
+            })
     }
 }
 
@@ -1088,6 +1162,29 @@ mod tests {
         // Resized pictures get an even width; unresized ones keep theirs.
         assert_eq!(output_size(1920, 1080, 1.0, (1447, 900), false), (1446, 814));
         assert_eq!(output_size(1279, 720, 1.0, (1920, 1080), false), (1279, 720));
+    }
+
+    #[test]
+    fn pictures_follow_a_resized_window_in_steps() {
+        let room = (1920, 1080);
+        // Maximizing is one change: made for exactly that.
+        assert_eq!(FitSize::step((880, 500), (1920, 950), room, true), (1920, 950));
+        // Dragging: always enough pixels, never far too many, few sizes.
+        for sizes in [(500..1900).step_by(7).collect::<Vec<u32>>(), (500..1900).rev().step_by(7).collect()] {
+            let mut size = (sizes[0], sizes[0] / 2);
+            let mut made = 0;
+            for w in sizes {
+                let new = FitSize::step(size, (w, w / 2), room, false);
+                made += (new != size) as u32;
+                size = new;
+                assert!(size.0 >= w && size.1 >= w / 2, "{size:?} for {w}");
+                assert!(size.0 * 4 <= w * 5 && size.0 <= room.0, "{size:?} for {w}");
+            }
+            assert!(made <= 12, "{made} sizes");
+        }
+        // Once the window has its size, pictures are made for exactly that.
+        let mut fit = FitSize { seen: (900, 500), since: std::time::Instant::now() - FIT_SETTLE, size: (1000, 560) };
+        assert_eq!(fit.get((900, 500), room), (900, 500));
     }
 
     fn test_frame(fmt: ff::AVPixelFormat, w: i32, h: i32) -> Frame {

@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn playlists_from_other_systems_find_their_files() {
-        let dir = std::env::temp_dir().join(format!("mavplayer-m3u-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mavplayer-other-m3u-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("Music")).unwrap();
         for f in ["Music/a song.mp3", "100%25.mp3", "b.mp3"] {
             std::fs::write(dir.join(f), b"x").unwrap();

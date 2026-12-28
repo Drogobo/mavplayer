@@ -13,7 +13,10 @@ use crate::settings::{
     BUNDLED_SUB_FONT_FAMILY, BarControl, DEFAULT_SUB_FONT_FAMILY, IconTheme, OpenMode, PlaylistThumbnails, RunningMode,
     ScrollAction, SeekDragMode, Settings, SubPosition, SubStyle, ThemeMode,
 };
-use gpui::{AnyElement, ClickEvent, Context, SharedString, div, prelude::*, px};
+use gpui::{
+    AnyElement, Bounds, ClickEvent, Context, CursorStyle, DragMoveEvent, MouseButton, Pixels, SharedString, Window,
+    div, prelude::*, px,
+};
 
 /// A page of the Preferences window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,37 @@ impl Page {
     ];
     /// The pages that start a new group in the list.
     const GROUPS: [Page; 3] = [Page::Appearance, Page::Mouse, Page::Storage];
+}
+
+/// A bottom bar control being dragged to another place in the list. It lives
+/// as long as the drag, and draws nothing: the row itself follows the pointer.
+#[derive(Clone, Copy)]
+pub struct BarDrag {
+    control: BarControl,
+    /// The rows of its side of the title, where they were last seen.
+    list: Bounds<Pixels>,
+}
+
+impl Render for BarDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Moves `c` to place `to` among the shown controls on its side of the title
+/// (the last place if there are fewer). Returns whether anything changed.
+fn place_bar_control(list: &mut [BarControl], c: BarControl, to: usize) -> bool {
+    // Where in `list` the controls on that side are; the others stay put.
+    let slots: Vec<usize> = (0..list.len()).filter(|&i| list[i].on_left() == c.on_left()).collect();
+    let Some(from) = slots.iter().position(|&i| list[i] == c) else { return false };
+    let to = to.min(slots.len() - 1);
+    let mut side: Vec<BarControl> = slots.iter().map(|&i| list[i]).collect();
+    side.remove(from);
+    side.insert(to, c);
+    for (i, x) in slots.into_iter().zip(side) {
+        list[i] = x;
+    }
+    from != to
 }
 
 /// One column of options.
@@ -972,23 +1006,12 @@ impl PlayerView {
     fn bar_controls_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let enabled = &self.settings.bar_controls;
-        let mut col =
-            div().flex().flex_col().child(self.section("Buttons")).child(
-                div().pb_1().text_size(px(11.)).text_color(t.text_dim).child(
-                    "Play/Pause is always shown. A window too narrow for all of them hides some until it is wider.",
-                ),
-            );
-        let small_btn = |id: String, i: Icon, active: bool| {
-            div()
-                .id(SharedString::from(id))
-                .size(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .when(active, |d| d.cursor_pointer().hover(|s| s.bg(t.hover)))
-                .child(icon(i, px(14.), if active { t.text } else { t.text_disabled }))
-        };
+        let mut col = div().flex().flex_col().child(self.section("Buttons")).child(
+            div().pb_1().text_size(px(11.)).text_color(t.text_dim).child(
+                "Drag to reorder. Play/Pause is always shown, and a window too narrow for all of them hides some.",
+            ),
+        );
+        let dragged = self.bar_drag.upgrade().map(|d| d.read(cx).control);
         for left in [true, false] {
             col = col.child(div().pt_2().text_size(px(12.)).text_color(t.text_dim).child(if left {
                 "Left of the title"
@@ -998,34 +1021,124 @@ impl PlayerView {
             // Shown ones in their order, then the hidden ones.
             let on: Vec<BarControl> = enabled.iter().copied().filter(|c| c.on_left() == left).collect();
             let off = BarControl::ALL.into_iter().filter(|c| c.on_left() == left && !on.contains(c));
-            let n = on.len();
-            let items: Vec<(BarControl, bool)> = on.iter().map(|&c| (c, true)).chain(off.map(|c| (c, false))).collect();
-            for (i, (c, shown)) in items.into_iter().enumerate() {
-                let (up, down) = (shown && i > 0, shown && i + 1 < n);
-                let id = format!("{c:?}");
-                let control = div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(small_btn(format!("bar-up-{id}"), Icon::Up, up).when(up, |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_bar_control(c, -1);
-                            this.apply_settings(cx);
-                        }))
-                    }))
-                    .child(small_btn(format!("bar-down-{id}"), Icon::Down, down).when(down, |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| {
-                            this.move_bar_control(c, 1);
-                            this.apply_settings(cx);
-                        }))
-                    }))
-                    .child(div().w(px(8.)))
-                    .child(self.toggle(format!("tg-bar-{id}"), shown, move |this, _| this.toggle_bar_control(c), cx))
-                    .into_any_element();
-                col = col.child(self.row(c.label(), None, control));
+            let mut list = div().flex().flex_col();
+            for (c, shown) in on.iter().map(|&c| (c, true)).chain(off.map(|c| (c, false))) {
+                list = list.child(self.bar_control_row(c, shown, dragged == Some(c), cx));
             }
+            let list = list.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<BarControl>, window, cx| {
+                if ev.drag(cx).on_left() != left {
+                    return;
+                }
+                cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                if let Some(drag) = this.bar_drag.upgrade() {
+                    drag.update(cx, |d, _| d.list = ev.bounds);
+                    this.drag_bar_control(ev.event.position.y, cx);
+                }
+            }));
+            col = col.child(list);
         }
         col.into_any_element()
+    }
+
+    /// One control in the list. A shown one can be dragged to another place.
+    fn bar_control_row(&self, c: BarControl, shown: bool, dragged: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let group = SharedString::from(format!("bar-row-{c:?}"));
+        let dots = |n: usize| (0..n).map(|_| div().size(px(2.)).rounded(px(1.)));
+        let grip = div().flex_none().w(px(7.)).flex().justify_between().when(shown, |d| {
+            d.children((0..2).map(|_| {
+                div().flex().flex_col().gap(px(3.)).children(dots(3).map(|dot| {
+                    dot.bg(if dragged { t.accent } else { t.text_disabled })
+                        .when(!dragged, |d| d.group_hover(group.clone(), |s| s.bg(t.text)))
+                }))
+            }))
+        });
+        let view = cx.entity().downgrade();
+        div()
+            .id(group.clone())
+            .group(group)
+            .relative()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(t.border.opacity(0.5))
+            .when(dragged, |d| {
+                d.text_color(t.accent).child(
+                    div().absolute().top_0().bottom_0().left(px(-8.)).right(px(-8.)).rounded(px(7.)).bg(t.accent_soft),
+                )
+            })
+            .child(grip)
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(c.label()))
+            .child(
+                // Pressing the switch doesn't pick the row up.
+                div()
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.toggle(format!("tg-bar-{c:?}"), shown, move |this, _| this.toggle_bar_control(c), cx)),
+            )
+            .when(shown, |d| {
+                d.cursor_grab().on_drag(c, move |&control, _, window, cx| {
+                    let drag = cx.new(|_| BarDrag { control, list: Bounds::default() });
+                    view.update(cx, |this, cx| {
+                        this.bar_drag = drag.downgrade();
+                        this.scroll_while_dragging(window, cx);
+                    })
+                    .ok();
+                    drag
+                })
+            })
+            .into_any_element()
+    }
+
+    /// Puts the dragged control in the row at `y`. The rows change places while
+    /// it is dragged, so it doesn't matter where it is let go.
+    fn drag_bar_control(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.bar_drag.upgrade() else { return };
+        let BarDrag { control, list } = *drag.read(cx);
+        if list.size.height <= px(0.) {
+            return;
+        }
+        // The rows, hidden controls included, are all equally high.
+        let rows = BarControl::ALL.iter().filter(|c| c.on_left() == control.on_left()).count();
+        let row = (y - list.top()) / list.size.height * rows as f32;
+        if place_bar_control(&mut self.settings.bar_controls, control, row.max(0.) as usize) {
+            self.apply_settings(cx);
+        }
+    }
+
+    /// Scrolls the page while a control is held near its top or bottom, until
+    /// the drag ends.
+    fn scroll_while_dragging(&self, window: &Window, cx: &mut Context<Self>) {
+        const EDGE: f32 = 36.;
+        const FASTEST: f32 = 9.;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                let dragging = this.update_in(cx, |this, window, cx| {
+                    let Some(drag) = this.bar_drag.upgrade() else { return false };
+                    let y = window.mouse_position().y;
+                    let (view, offset) = (this.options_scroll.bounds(), this.options_scroll.offset());
+                    // How far into either edge the pointer is, down is positive.
+                    let into =
+                        (f32::from(y - view.bottom()) + EDGE).max(0.) - (f32::from(view.top() - y) + EDGE).max(0.);
+                    let step = px((into / EDGE).clamp(-1., 1.) * FASTEST);
+                    let scrolled = (offset.y - step).clamp(-this.options_scroll.max_offset().height, px(0.));
+                    if scrolled != offset.y {
+                        this.options_scroll.set_offset(gpui::point(offset.x, scrolled));
+                        drag.update(cx, |d, _| d.list.origin.y += scrolled - offset.y);
+                        this.drag_bar_control(y, cx);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(dragging, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Shows or hides `c` in the bottom bar. A control that comes back goes
@@ -1038,22 +1151,6 @@ impl PlayerView {
             let rank = |x: BarControl| BarControl::ALL.iter().position(|&a| a == x).unwrap_or(usize::MAX);
             let at = list.iter().position(|&x| rank(x) > rank(c)).unwrap_or(list.len());
             list.insert(at, c);
-        }
-    }
-
-    /// Moves `c` one place earlier (`-1`) or later (`1`) among the shown
-    /// controls on its side of the title.
-    fn move_bar_control(&mut self, c: BarControl, dir: i32) {
-        let list = &mut self.settings.bar_controls;
-        let Some(i) = list.iter().position(|&x| x == c) else { return };
-        let same_side = |x: &BarControl| x.on_left() == c.on_left();
-        let j = if dir < 0 {
-            list[..i].iter().rposition(same_side)
-        } else {
-            list[i + 1..].iter().position(same_side).map(|k| i + 1 + k)
-        };
-        if let Some(j) = j {
-            list.swap(i, j);
         }
     }
 
@@ -1520,5 +1617,28 @@ impl PlayerView {
                 open_config.into_any_element(),
             ))
             .child(self.row("Reset all preferences", Some("Keyboard shortcuts too"), reset.into_any_element()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use BarControl::*;
+
+    #[test]
+    fn bar_controls_move_within_their_side() {
+        let mut l = vec![Stop, Subtitles, Previous, Speed, Next, Volume];
+        // Not onto its own place.
+        assert!(!place_bar_control(&mut l, Stop, 0));
+        // Several places at once; the other side stays as it is.
+        assert!(place_bar_control(&mut l, Stop, 2));
+        assert_eq!(l, [Previous, Subtitles, Next, Speed, Stop, Volume]);
+        assert!(place_bar_control(&mut l, Volume, 0));
+        assert_eq!(l, [Previous, Volume, Next, Subtitles, Stop, Speed]);
+        // Past the end (over the hidden ones) is the last place.
+        assert!(place_bar_control(&mut l, Previous, 9));
+        assert_eq!(l, [Next, Volume, Stop, Subtitles, Previous, Speed]);
+        // A hidden control has no place.
+        assert!(!place_bar_control(&mut l, Shuffle, 1));
     }
 }

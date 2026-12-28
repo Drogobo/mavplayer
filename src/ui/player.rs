@@ -24,6 +24,7 @@ use gpui::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, ImageId, PathPromptOptions, Pixels, Point,
     RenderImage, Subscription, Window, px, size,
 };
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -265,6 +266,8 @@ pub struct PlayerView {
     pub modal_scroll: gpui::ScrollHandle,
     pub options_scroll: gpui::ScrollHandle,
     pub tabs_scroll: gpui::ScrollHandle,
+    /// The bottom bar control being dragged in Preferences, while it is.
+    pub bar_drag: gpui::WeakEntity<super::preferences::BarDrag>,
     pub dvd_titles: Option<(String, Vec<DvdTitle>)>,
     /// What the Open Disc dialog found in the selected drive or image
     /// (`None` while it is being read).
@@ -670,6 +673,7 @@ impl PlayerView {
             modal_scroll: gpui::ScrollHandle::new(),
             options_scroll: gpui::ScrollHandle::new(),
             tabs_scroll: gpui::ScrollHandle::new(),
+            bar_drag: gpui::WeakEntity::new_invalid(),
             dvd_titles: None,
             disc_scan: None,
             reading_disc: false,
@@ -1070,7 +1074,11 @@ impl PlayerView {
         if self.playlist_save_at.elapsed() >= Duration::from_secs(1) {
             self.playlist_save_at = Instant::now();
             if self.playlist_library.autosave() {
+                let active = self.playlist_library.active;
+                let unsaved = self.playlist_unsaved(active);
                 self.save_playlist_session(false, false);
+                // Writing the file failed, or works again.
+                changed |= self.playlist_unsaved(active) != unsaved;
             }
         }
         if self.scrub.is_none() {
@@ -1628,18 +1636,23 @@ impl PlayerView {
         }
     }
 
+    /// The playlist's items as they are saved: with absolute paths.
+    fn playlist_sources(&self) -> impl Iterator<Item = Cow<'_, MediaSource>> {
+        self.playlist.items.iter().map(|it| match &it.source {
+            MediaSource::File(path) if path.is_relative() => {
+                Cow::Owned(MediaSource::File(std::path::absolute(path).unwrap_or_else(|_| path.clone())))
+            }
+            source => Cow::Borrowed(source),
+        })
+    }
+
+    /// Whether playlist `index` of the library has changes that aren't saved.
+    pub(super) fn playlist_unsaved(&self, index: usize) -> bool {
+        self.playlist_library.unsaved(index, self.playlist_sources())
+    }
+
     fn playlist_snapshot(&self) -> PlaylistSnapshot {
-        let sources: Vec<_> = self
-            .playlist
-            .items
-            .iter()
-            .map(|it| match &it.source {
-                MediaSource::File(path) if path.is_relative() => {
-                    MediaSource::File(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
-                }
-                source => source.clone(),
-            })
-            .collect();
+        let sources: Vec<_> = self.playlist_sources().map(Cow::into_owned).collect();
         let current = self.playlist.current.filter(|&i| i < sources.len());
         let previous = self.playlist_library.snapshot();
         let position = current.and_then(|i| {

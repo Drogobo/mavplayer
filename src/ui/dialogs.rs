@@ -10,8 +10,8 @@ use crate::icons::Icon;
 use crate::playlist;
 use crate::settings::{BUNDLED_SUB_FONT_FAMILY, DEFAULT_SUB_FONT_FAMILY};
 use gpui::{
-    AnyElement, ClickEvent, Context, Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, Resource,
-    SharedString, Window, canvas, deferred, div, img, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, CursorStyle, Focusable, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Resource, SharedString, Window, canvas, deferred, div, img, prelude::*, px, relative,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -356,6 +356,7 @@ impl PlayerView {
         let t = self.theme;
         let (offset_x, offset_y) = self.modal_offset;
         let bounds_cell = self.modal_bounds.clone();
+        let moving = self.modal_drag_origin.is_some();
         deferred(
             div()
                 .id("modal-backdrop")
@@ -381,6 +382,7 @@ impl PlayerView {
                     };
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.modal_drag_origin = None;
+                        cx.notify();
                         return;
                     }
                     // The bounds are snapshotted at mouse-down. Using the live,
@@ -398,7 +400,9 @@ impl PlayerView {
                             this.end_drag(window, cx);
                             cx.stop_propagation();
                         }
-                        this.modal_drag_origin = None;
+                        if this.modal_drag_origin.take().is_some() {
+                            cx.notify();
+                        }
                     }),
                 )
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -427,7 +431,12 @@ impl PlayerView {
                                     bounds_cell.set(bounds);
                                     bounds
                                 },
-                                |_, _, _, _| {},
+                                // Wherever the pointer gets to while it holds the dialog.
+                                move |_, _, window, _| {
+                                    if moving {
+                                        window.set_window_cursor_style(CursorStyle::ClosedHand);
+                                    }
+                                },
                             )
                             .absolute()
                             .size_full(),
@@ -438,7 +447,7 @@ impl PlayerView {
                                 .flex()
                                 .items_center()
                                 .h(px(46.))
-                                .cursor_pointer()
+                                .cursor_grab()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -461,6 +470,7 @@ impl PlayerView {
                                             initial: this.modal_offset,
                                             limits,
                                         });
+                                        cx.notify();
                                         cx.stop_propagation();
                                     }),
                                 )

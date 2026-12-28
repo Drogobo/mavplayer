@@ -449,7 +449,8 @@ before (hand-over or quit).
   GPU devices every second.
 - With CUDA, pictures are resized and converted to BGRA on the GPU
   (`scale_cuda`, needs FFmpeg 9.1 for BGRA) and downloaded once, at display
-  size, into pinned memory. Other frames downloaded from a hardware decoder
+  size, into pinned memory. They wait in the queue at up to the screen's
+  size, so a window that grows never shows small ones blown up. Other frames downloaded from a hardware decoder
   come from a buffer pool (`DownloadPool` in `decoder.rs`).
 - "Auto" decoder threads means at most 4 (8 for software decoding above
   1080p), not FFmpeg's one per CPU. Each frame thread holds its own pictures.

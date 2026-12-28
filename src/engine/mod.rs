@@ -99,6 +99,9 @@ pub struct Controls {
     pub video_adjust: Mutex<(u64, VideoAdjust)>,
     /// Largest useful output size in physical pixels (w << 32 | h).
     pub target_size: AtomicU64,
+    /// The screen the window is on, in physical pixels (w << 32 | h; 0 until
+    /// known): pictures wait in the queue large enough for any window on it.
+    pub display_size: AtomicU64,
     /// The UI has reported `target_size` (until then it is a 4K guess,
     /// which mustn't start GPU upscaling for a window that isn't open).
     pub target_known: AtomicBool,
@@ -111,6 +114,12 @@ impl Controls {
     pub fn target_size(&self) -> (u32, u32) {
         let v = self.target_size.load(Ordering::Relaxed);
         ((v >> 32) as u32, v as u32)
+    }
+    /// `target`, or the whole screen if that is larger: the size to keep
+    /// pictures at that are fitted to the window only as they are shown.
+    pub fn room_for(&self, target: (u32, u32)) -> (u32, u32) {
+        let d = self.display_size.load(Ordering::Relaxed);
+        (target.0.max((d >> 32) as u32), target.1.max(d as u32))
     }
     pub fn speed(&self) -> f64 {
         self.speed.get()
@@ -619,6 +628,7 @@ impl Player {
                 audio_fx: Mutex::new((0, AudioFx::default())),
                 video_adjust: Mutex::new((0, VideoAdjust::default())),
                 target_size: AtomicU64::new((3840u64 << 32) | 2160),
+                display_size: AtomicU64::new(0),
                 target_known: AtomicBool::new(false),
                 output: Mutex::new(Weak::new()),
             }),
@@ -957,10 +967,25 @@ impl Player {
     /// UI's layout code calls with each size it lays the video out at.
     pub fn target_size_setter(&self) -> impl Fn(u32, u32) + 'static {
         let c = self.controls.clone();
+        // Weak: the UI's last layout keeps this.
+        let ctx = self.session.as_ref().map(|s| Arc::downgrade(&s.ctx));
         move |w, h| {
-            c.target_size.store(((w.max(16) as u64) << 32) | h.max(16) as u64, Ordering::Relaxed);
+            let size = ((w.max(16) as u64) << 32) | h.max(16) as u64;
+            let before = c.target_size.swap(size, Ordering::Relaxed);
             c.target_known.store(true, Ordering::Relaxed);
+            // A paused presenter redoes the picture now, not at its next look.
+            if before != size
+                && let Some(ctx) = ctx.as_ref().and_then(Weak::upgrade)
+            {
+                ctx.frames.kick();
+            }
         }
+    }
+
+    /// Tells the engine the size of the screen the window is on, in physical
+    /// pixels.
+    pub fn set_display_size(&self, w: u32, h: u32) {
+        self.controls.display_size.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
     }
 
     pub fn select_track(&self, kind: TrackKind, id: Option<TrackId>) {

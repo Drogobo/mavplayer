@@ -72,3 +72,7 @@ selected. The Linux portal gets each as a `FileFilter` (MIME types plus
 names in any case), Windows as `SetFileTypes`, and macOS, whose open panel has
 no list of types, shows only the first filter's extensions
 (`setAllowedFileTypes:`). Directory pickers ignore it.
+
+`stacksafe` is raised from 0.1 to 1.0.2 or later. 0.1's macro uses
+`proc-macro-error2`, which re-exports a private `extern crate`: Rust warns that
+it will become an error (rust-lang/rust#127909), and no fixed release exists.

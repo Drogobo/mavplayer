@@ -12,6 +12,7 @@ use crate::engine::MediaSource;
 use crate::playlist::{M3uEntry, PLAYLIST_EXTS, is_hls, m3u_text, read_playlist_file};
 use crate::settings::{config_dir, write_atomic, write_json};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -261,6 +262,9 @@ pub(crate) struct Slot {
     /// The name or autosave was changed here (`meta_dirty` alone: the current
     /// item or position, which must not bring back an old name).
     name_dirty: bool,
+    /// Edits that never reached the file because it can't be written
+    /// (`read_only`).
+    unwritten: bool,
     /// Writing the file failed: `items_dirty` stays for another try later.
     write_failed: Option<Instant>,
     /// The file as last read or written here.
@@ -284,6 +288,7 @@ impl Slot {
             items_dirty: false,
             meta_dirty: false,
             name_dirty: false,
+            unwritten: false,
             write_failed: None,
             stamp: None,
         }
@@ -301,6 +306,15 @@ impl Slot {
     /// Edits not saved yet (autosave off).
     fn unsaved(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.sources != self.saved.sources)
+    }
+
+    /// Whether to tell the user that changes to the items aren't saved.
+    /// `edited`: they differ from what was saved, which autosave takes care of
+    /// by itself unless writing fails. The default playlist and temporary ones
+    /// are there to be replaced, so nothing is said about those.
+    fn warns_unsaved(&self, edited: bool) -> bool {
+        let scratch = self.temporary() || (self.link.is_none() && self.name == DEFAULT_NAME);
+        !scratch && (self.unwritten || self.items_dirty || (!self.autosave && edited))
     }
 
     /// The items changed and their file can be written (again) now.
@@ -329,6 +343,7 @@ impl Slot {
 
     fn read_items(&mut self, path: &Path) -> io::Result<()> {
         self.stamp = stamp(path);
+        self.unwritten = false;
         self.extinf.clear();
         self.saved.sources.clear();
         let result = read_playlist_file(path);
@@ -513,6 +528,16 @@ impl Library {
         &self.slots[self.active]
     }
 
+    /// Whether playlist `index` has changes to its items that aren't saved.
+    /// `shown` is what the window shows of the active playlist, which is newer
+    /// than the last `capture`.
+    pub fn unsaved<'a>(&self, index: usize, shown: impl Iterator<Item = Cow<'a, MediaSource>>) -> bool {
+        let slot = &self.slots[index];
+        let edited =
+            if index == self.active { !shown.eq(slot.saved.sources.iter().map(Cow::Borrowed)) } else { slot.unsaved() };
+        slot.warns_unsaved(edited)
+    }
+
     pub fn capture(&mut self, mut snapshot: Snapshot, exact: bool, manual: bool) {
         snapshot.normalize();
         let slot = &mut self.slots[self.active];
@@ -520,8 +545,12 @@ impl Library {
             slot.write_failed = None; // asked for: try now
         }
         if (manual || (slot.autosave && (exact || snapshot.needs_autosave(&slot.saved)))) && slot.saved != snapshot {
-            if slot.saved.sources != snapshot.sources && !slot.read_only {
-                slot.items_dirty = true;
+            if slot.saved.sources != snapshot.sources {
+                if slot.read_only {
+                    slot.unwritten = true;
+                } else {
+                    slot.items_dirty = true;
+                }
             }
             if (slot.saved.current, slot.saved.position) != (snapshot.current, snapshot.position) {
                 slot.meta_dirty = true;
@@ -762,6 +791,7 @@ impl Library {
                         if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) {
                             slot.read_only = true;
                             slot.items_dirty = false;
+                            slot.unwritten = true;
                         }
                         slot.write_failed = Some(Instant::now());
                         failed = Some(io::Error::new(e.kind(), format!("{}: {e}", slot.name)));
@@ -938,6 +968,72 @@ mod tests {
         lib.flush().unwrap();
         let now = Library::load_in(dir.clone(), true);
         assert_eq!(now.snapshot().sources, snapshot("b", 0.0).sources);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What the playlist panel says about the active playlist showing `shown`.
+    fn unsaved(lib: &Library, shown: &Snapshot) -> bool {
+        lib.unsaved(lib.active, shown.sources.iter().map(Cow::Borrowed))
+    }
+
+    #[test]
+    fn unsaved_changes_are_told_except_for_scratch_playlists() {
+        let (dir, mut lib) = library("unsaved");
+        let (one, two) = (snapshot("a", 1.0), snapshot("b", 1.0));
+        // Never for the default playlist, saved by itself or not.
+        lib.set_autosave(false);
+        assert!(!unsaved(&lib, &one));
+        // With autosave there is nothing to tell…
+        lib.create("Mix".into());
+        lib.capture(one.clone(), true, false);
+        lib.flush().unwrap();
+        assert!(!unsaved(&lib, &two));
+        // …without it, edits count until saved or undone; the position doesn't.
+        lib.set_autosave(false);
+        assert!(unsaved(&lib, &two));
+        assert!(!unsaved(&lib, &snapshot("a", 90.0)));
+        lib.capture(two.clone(), true, false);
+        lib.flush().unwrap();
+        assert!(unsaved(&lib, &two));
+        // Another playlist's edits still show in the list.
+        let mix = lib.active;
+        lib.switch(0);
+        assert!(lib.unsaved(mix, std::iter::empty()));
+        lib.switch(mix);
+        lib.capture(two.clone(), true, true);
+        lib.flush().unwrap();
+        assert!(!unsaved(&lib, &two));
+        // Opened files go to a temporary playlist, there to be replaced.
+        lib.make_room();
+        assert_eq!(lib.name(), OPENED_NAME);
+        assert!(!unsaved(&lib, &one));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_that_cant_be_written_are_told() {
+        let (dir, mut lib) = library("unwritten");
+        lib.create("List".into());
+        lib.capture(snapshot("a", 1.0), true, false);
+        lib.flush().unwrap();
+        // A folder in the way of the file: writing it fails for now.
+        let file = lib.active_slot().file(&lib.store).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("x")).unwrap();
+        let edit = snapshot("b", 1.0);
+        lib.capture(edit.clone(), true, false);
+        assert!(lib.flush().is_err());
+        assert!(unsaved(&lib, &edit));
+        std::fs::remove_dir_all(&file).unwrap();
+        lib.capture(edit.clone(), true, true);
+        lib.flush().unwrap();
+        assert!(!unsaved(&lib, &edit));
+        // A file that can't be written at all, even when asked to.
+        lib.slots[lib.active].read_only = true;
+        let edit = snapshot("c", 1.0);
+        lib.capture(edit.clone(), true, true);
+        lib.flush().unwrap();
+        assert!(unsaved(&lib, &edit));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
